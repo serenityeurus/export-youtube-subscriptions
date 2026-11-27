@@ -3792,5 +3792,86 @@ class Issue24DocsTests(unittest.TestCase):
         self.assertIn("previewed on every run", text)
 
 
+class Issue25DocsTests(unittest.TestCase):
+    """README: uv, the no-uv alternative, and host scheduling (cron, launchd)."""
+
+    @classmethod
+    def setUpClass(cls):
+        with open(os.path.join(REPO_DIR, "README.md"), encoding="utf-8") as handle:
+            cls.readme = handle.read()
+
+    def cron_line(self):
+        match = re.search(r"\n```\n(\d+ \d+ \* \* \* .*?)\n```\n", self.readme)
+        self.assertIsNotNone(match, "README has no crontab line in a code block")
+        return match.group(1)
+
+    def test_shebang_described_matches_the_executable(self):
+        with open(os.path.join(REPO_DIR, "export-youtube-subscriptions"), encoding="utf-8") as handle:
+            shebang = handle.readline().strip()
+        self.assertIn(f"`{shebang}`", self.readme)
+
+    def test_uv_install_and_venv_alternative(self):
+        for expected in (
+            "curl -LsSf https://astral.sh/uv/install.sh | sh",
+            "brew install uv",
+            "pipx install uv",
+            "uv --version",
+            "https://docs.astral.sh/uv/getting-started/installation/",
+            "python3 -m venv .venv && .venv/bin/pip install -r requirements.txt",
+            ".venv/bin/python export-youtube-subscriptions",
+        ):
+            self.assertIn(expected, self.readme)
+        # A bare global `pip install` breaks on externally managed Pythons.
+        self.assertNotIn("python3 -m pip install -r requirements.txt", self.readme)
+
+    def test_cron_line_is_absolute_locked_logged_and_non_interactive(self):
+        line = self.cron_line()
+        command = line.split(None, 5)[5]
+        self.assertNotIn("%", line)  # cron turns % into a newline
+        self.assertNotIn("~", command)
+        self.assertTrue(command.startswith("cd /"), command)
+        for expected in ("/usr/bin/flock -n ", " run --script /", "--non-interactive", ">> /", "2>&1"):
+            self.assertIn(expected, command)
+
+    def test_launchd_plist_parses_and_runs_non_interactive(self):
+        import plistlib
+
+        match = re.search(r"```xml\n(.*?)```\n", self.readme, re.S)
+        self.assertIsNotNone(match)
+        plist = plistlib.loads(match.group(1).encode("utf-8"))
+        self.assertEqual(plist["Label"], "local.export-youtube-subscriptions")
+        args = plist["ProgramArguments"]
+        self.assertTrue(all(not arg.startswith("~") for arg in args))
+        self.assertTrue(args[0].startswith("/"))
+        self.assertIn("--non-interactive", args)
+        self.assertIn("Hour", plist["StartCalendarInterval"])
+        for expected in ("launchctl bootstrap gui/$(id -u) ", "launchctl bootout gui/$(id -u)/", "Full Disk Access"):
+            self.assertIn(expected, self.readme)
+
+    def section(self, heading):
+        start = self.readme.index(heading)
+        end = self.readme.find("\n#", start + len(heading))
+        return self.readme[start:end if end != -1 else None]
+
+    def test_failed_run_section_does_not_contradict_half_applied_writes(self):
+        # A write failure (exit 2) can leave a run half applied, see the Exit codes list.
+        self.assertIn("**half applied**", self.readme)
+        failed = self.section("#### When a scheduled run fails")
+        self.assertNotRegex(failed, r"(?m)^Nothing is written on a failed run")
+        self.assertIn("failed write (exit `2`)", failed)
+        self.assertIn("half applied", failed)
+
+    def test_venv_recipe_names_the_debian_python3_venv_package(self):
+        no_uv = self.section("### Run without uv")
+        self.assertNotIn("needs only `python3`", no_uv)
+        self.assertIn("sudo apt install python3-venv", no_uv)
+
+    def test_uv_cache_clean_and_launchagent_limits_are_stated(self):
+        self.assertIn("`uv cache clean` clears all of uv's cache", self.readme)
+        launchd = self.section("#### macOS: launchd (recommended)")
+        self.assertIn("only while you are logged in", launchd)
+        self.assertIn("LaunchDaemon", launchd)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -32,16 +32,51 @@ Keep the client file and the token private. `.gitignore` already excludes `*clie
 
 ## Usage
 
-You need Python 3.9 or newer.
+You need Python 3.9 or newer, and either [uv](#run-with-uv) or a [virtualenv](#run-without-uv).
 
 ```sh
-# Option A: uv. The script declares its dependencies inline (PEP 723).
+# With uv: the executable declares its dependencies inline (PEP 723).
 ./export-youtube-subscriptions --output-dir ~/notes/youtube
 
-# Option B: plain pip
-python3 -m pip install -r requirements.txt
-python3 export-youtube-subscriptions --output-dir ~/notes/youtube
+# Without uv: a virtualenv in the checkout.
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+.venv/bin/python export-youtube-subscriptions --output-dir ~/notes/youtube
 ```
+
+### Run with uv
+
+The executable starts with the shebang `#!/usr/bin/env -S uv run --script` and a PEP 723 block that lists its dependencies (`google-api-python-client`, `google-auth-oauthlib`). So `./export-youtube-subscriptions` asks uv to run it: on the first run uv resolves those libraries into an environment in its own cache (`uv cache dir`) and reuses it on later runs. Nothing is installed into your system Python, the checkout or your user site-packages. To remove that environment, run `uv cache clean`; the next run builds it again. `uv cache clean` clears all of uv's cache, not only this tool's, so other uv projects and scripts download their packages again too.
+
+uv is optional. It is needed only for the direct `./export-youtube-subscriptions` form and for the ruff step of `make ci` (ruff runs through `uvx`, and is skipped when `uvx` is not installed). Everything else works with plain Python (see [Run without uv](#run-without-uv)).
+
+Install uv with one of these (see the [uv installation docs](https://docs.astral.sh/uv/getting-started/installation/) for others):
+
+```sh
+# macOS or Linux: the official installer (puts uv in ~/.local/bin)
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# macOS: Homebrew (puts uv in /opt/homebrew/bin, or /usr/local/bin on Intel)
+brew install uv
+
+# any OS with pipx
+pipx install uv
+```
+
+The installer adds `~/.local/bin` to your shell's `PATH` for new shells only, so open a new terminal first (with pipx, run `pipx ensurepath` once if `~/.local/bin` is not on your `PATH`). Check it: `uv --version` prints the version, and `command -v uv` prints the absolute path you need for [scheduled runs](#scheduling-on-the-host-cron-or-launchd).
+
+### Run without uv
+
+A virtualenv in the checkout (`.venv/` is gitignored). It needs `python3` and its `venv` module. On Debian and Ubuntu that module is a separate package, and `python3 -m venv` fails (exit 1, "ensurepip is not available") until you run `sudo apt install python3-venv`. After installing it, run the same commands again:
+
+```sh
+cd ~/repos/export-youtube-subscriptions
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+.venv/bin/python export-youtube-subscriptions --help
+```
+
+Always start the tool as `.venv/bin/python export-youtube-subscriptions`. `./export-youtube-subscriptions` still goes through the uv shebang and fails with `env: uv: No such file or directory` when uv is not installed. `requirements.txt` lists the same libraries as the inline block. To update them later: `.venv/bin/pip install -U -r requirements.txt`.
+
+Docker: a container image is planned in #26; its section will be linked here.
 
 On the first run, a browser opens for Google sign-in. The token is cached at `~/.config/export-youtube-subscriptions/token.json` (or `$XDG_CONFIG_HOME/...`) with mode `600`. Use `--token PATH` to change the location.
 
@@ -139,6 +174,109 @@ error: 7 of 30 listed channel(s) would be newly marked missing, more than the dr
 - The threshold is the `DROP_THRESHOLD` constant in `export_youtube_subscriptions.py`.
 
 The `--from-json` fixture is a JSON list of `{"id", "title", "topicIds"?, "topicCategories"?}`.
+
+### Scheduling on the host: cron or launchd
+
+This is for running the tool on a Linux or macOS host directly, outside a container.
+
+1. **Sign in once by hand**, as the user the job will run as, with the same token path (the default is fine). On a headless host use [Headless sign-in](#headless-sign-in).
+
+   ```sh
+   cd ~/repos/export-youtube-subscriptions
+   ./export-youtube-subscriptions --output-dir ~/notes/pages   # or .venv/bin/python export-youtube-subscriptions ...
+   ```
+
+2. **Schedule it with `--non-interactive`**, so a run that would need a sign-in exits 3 instead of waiting for a browser (see [Scheduled runs](#scheduled-runs---non-interactive)).
+
+cron and launchd start jobs with a minimal environment. cron's `PATH` is `/usr/bin:/bin`, which holds neither uv (`~/.local/bin`, `/opt/homebrew/bin`) nor your virtualenv, and launchd expands neither `~` nor `$HOME`. So every path in the job is absolute, and uv is called by its full path (`command -v uv` prints it). `<uv> run --script <executable>` is exactly what the shebang does. The examples use the user `you`, the checkout `~/repos/export-youtube-subscriptions` and the output dir `~/notes/pages`; replace them with yours.
+
+#### Linux: cron
+
+One line, daily at 07:17. It `cd`s into the checkout (a stable directory, where the client file is found), takes a lock with `flock -n` so a run never starts while the previous one is still going, and appends everything it prints, then its exit code, to a log file:
+
+```
+17 7 * * * cd /home/you/repos/export-youtube-subscriptions && /usr/bin/flock -n /tmp/export-youtube-subscriptions.lock /home/you/.local/bin/uv run --script /home/you/repos/export-youtube-subscriptions/export-youtube-subscriptions --non-interactive --output-dir /home/you/notes/pages >> /home/you/.local/state/export-youtube-subscriptions.log 2>&1; echo "exit $? $(date)" >> /home/you/.local/state/export-youtube-subscriptions.log
+```
+
+Without uv, replace `/home/you/.local/bin/uv run --script` with the virtualenv's Python: `... /usr/bin/flock -n /tmp/export-youtube-subscriptions.lock /home/you/repos/export-youtube-subscriptions/.venv/bin/python /home/you/repos/export-youtube-subscriptions/export-youtube-subscriptions --non-interactive ...`. Keep the line free of `%`: cron turns an unescaped `%` into a newline.
+
+Install it with `crontab -e` (paste the line), or save the line to a file and append it to your current crontab:
+
+```sh
+mkdir -p ~/.local/state
+(crontab -l 2>/dev/null; cat export-youtube-subscriptions.cron) | crontab -
+crontab -l   # the line is there
+```
+
+Check that it ran: to test, set the minute and hour to two minutes from now first, then read the log. A good run ends with the per-file summary lines and `exit 0`:
+
+```sh
+tail -n 20 ~/.local/state/export-youtube-subscriptions.log
+grep -i cron /var/log/syslog | tail   # or: journalctl -u cron --since today (the unit is crond on Fedora/RHEL)
+```
+
+A bare `exit 1` with no other output that day means `flock` skipped the run because the previous one still held the lock.
+
+#### macOS: launchd (recommended)
+
+On a Mac use a LaunchAgent instead of cron. A LaunchAgent runs only while you are logged in, so on a Mac where nobody is logged in it never runs. There, a LaunchDaemon (a plist in `/Library/LaunchDaemons` with a `UserName` key, loaded with `sudo`) is the option; it is not covered here. macOS has no `flock`, but launchd never starts a job while its previous run is still going, and it runs a job missed while the Mac was asleep when it wakes (cron skips it). cron also works, but it needs Full Disk Access (System Settings → Privacy & Security → Full Disk Access, add `/usr/sbin/cron`) when the output dir, checkout or token is in a protected folder such as `~/Documents`, `~/Desktop`, `~/Downloads` or iCloud Drive.
+
+Save this as `~/Library/LaunchAgents/local.export-youtube-subscriptions.plist`. Without uv, replace the first three `ProgramArguments` strings with `/Users/you/repos/export-youtube-subscriptions/.venv/bin/python`.
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.export-youtube-subscriptions</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/uv</string>
+    <string>run</string>
+    <string>--script</string>
+    <string>/Users/you/repos/export-youtube-subscriptions/export-youtube-subscriptions</string>
+    <string>--non-interactive</string>
+    <string>--output-dir</string>
+    <string>/Users/you/notes/pages</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/Users/you/repos/export-youtube-subscriptions</string>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>7</integer>
+    <key>Minute</key>
+    <integer>17</integer>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>/Users/you/Library/Logs/export-youtube-subscriptions.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/you/Library/Logs/export-youtube-subscriptions.log</string>
+</dict>
+</plist>
+```
+
+Load it, run it once now, and check the result:
+
+```sh
+plutil -lint ~/Library/LaunchAgents/local.export-youtube-subscriptions.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.export-youtube-subscriptions.plist
+launchctl kickstart gui/$(id -u)/local.export-youtube-subscriptions
+launchctl print gui/$(id -u)/local.export-youtube-subscriptions | grep 'last exit code'
+tail -n 20 ~/Library/Logs/export-youtube-subscriptions.log
+```
+
+After editing the plist, unload it with `launchctl bootout gui/$(id -u)/local.export-youtube-subscriptions` and run `bootstrap` again. The same `bootout` removes the job.
+
+#### When a scheduled run fails
+
+Apart from a failed write (exit `2`), a failed run writes nothing, so the files stay as the last good run left them. A failed write can leave the run half applied: some files replaced, others not, and with `--apply-overrides` a moved line in both files. See the write-failure paragraph under `2` in the [Exit codes](#scheduled-runs---non-interactive) list for how to recover. Read the exit code (`exit N` in the cron log, `last exit code` in `launchctl print`) and the `error:` line in the log:
+
+- `3`: the token needs a fresh sign-in. With the OAuth app in **Testing** this happens about every 7 days, when Google expires the refresh token; it also happens when the token file is missing or was revoked. The `error:` line ends with `run once by hand:` and a full command. Run that command once in a terminal (on a headless host add `--no-browser --auth-port PORT`, see [Headless sign-in](#headless-sign-in)); the next scheduled run works again. Publishing the app stops the weekly expiry. See [Scheduled runs](#scheduled-runs---non-interactive) for an example log line.
+- `1`: a network or API error. It is usually temporary, and the next run retries.
+- `2`: a setting, file or safety guard refused the run, or a file could not be written. The `error:` line says which; fix it, then run the job's command once by hand to check.
+- `69` with `flock: failed to execute ...: No such file or directory`, or `127` without `flock`: a path in the job is wrong, often uv's. Compare it with `command -v uv`.
 
 ## Env file
 
