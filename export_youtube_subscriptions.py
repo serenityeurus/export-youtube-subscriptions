@@ -19,7 +19,7 @@ import re
 import sys
 import tempfile
 from dataclasses import dataclass, field
-from typing import Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple, Union
 from urllib.parse import unquote
 
 SCOPES = ["https://www.googleapis.com/auth/youtube.readonly"]
@@ -872,7 +872,96 @@ def _save_token(path: str, creds) -> None:
         f.write(creds.to_json())
 
 
-def get_credentials(client_secrets: str, token_path: str, open_browser: bool = True, auth_port: int = 0):
+CLIENT_SECRETS_GLOB = "*client_secret*.json"  # what the built-in default searches for
+
+
+def _is_client_secrets_name(name: str) -> bool:
+    # Same test as CLIENT_SECRETS_GLOB, but case-sensitive on every OS (fnmatch
+    # folds case on macOS/Windows), matching how .gitignore treats the name.
+    return "client_secret" in name and name.endswith(".json")
+
+
+def find_client_secrets(search_dirs: Sequence[str]) -> Tuple[str, str]:
+    """The built-in default: the one ``*client_secret*.json`` file, as ``(path, dir)``.
+
+    Directories are tried in order and the first one with any match wins, so
+    a file in the cwd shadows the one next to the executable. Google names the
+    download ``client_secret_<id>.apps.googleusercontent.com.json``, hence a
+    substring match rather than a fixed name. Several matches in that directory
+    are a UsageError listing them all: picking one would silently sign in with
+    the wrong Google Cloud project. A missing or unreadable directory counts as
+    no match. Only regular files (or symlinks to them) count.
+    """
+    for directory in search_dirs:
+        try:
+            names = os.listdir(directory)
+        except OSError:
+            continue
+        matches = sorted(
+            os.path.join(directory, name)
+            for name in names
+            if _is_client_secrets_name(name) and os.path.isfile(os.path.join(directory, name))
+        )
+        if len(matches) == 1:
+            return matches[0], directory
+        if matches:
+            listed = ", ".join(repr(path) for path in matches)
+            raise UsageError(
+                f"several OAuth client secrets files in {directory!r}: {listed}; "
+                f"set {ENV_CLIENT_SECRETS} or pass --client-secrets to choose one"
+            )
+    searched = " or ".join(repr(directory) for directory in search_dirs)
+    raise UsageError(
+        f"OAuth client secrets not found: no {CLIENT_SECRETS_GLOB} file in {searched}; see README "
+        f"'Google Cloud setup', or set {ENV_CLIENT_SECRETS} / pass --client-secrets"
+    )
+
+
+class ClientSecretsLocator:
+    """The client secrets path, settled only when an OAuth sign-in needs it.
+
+    Callable: get_credentials() calls it after the cached token turned out to
+    be unusable, so a valid token never needs (or searches for) the file. An
+    explicit path (flag, env var, env file) is returned as is, even if missing:
+    get_credentials() then reports it instead of falling back to the search.
+    """
+
+    def __init__(self, path: Optional[str], source: str, search_dirs: Sequence[str] = ()):
+        self.path = path
+        self.source = source
+        self.search_dirs = tuple(search_dirs)
+        self.resolved: Optional[str] = None
+        self.found_in: Optional[str] = None
+
+    def __call__(self) -> str:
+        if self.resolved is None:
+            if self.path:
+                self.resolved = self.path
+            else:
+                self.resolved, self.found_in = find_client_secrets(self.search_dirs)
+        return self.resolved
+
+    def describe(self) -> str:
+        """One line for the run summary: which file and where it came from."""
+        if self.resolved is not None:
+            origin = f"found in {self.found_in}" if self.found_in else f"from {self.source}"
+            return f"{self.resolved} ({origin})"
+        if self.path:
+            return f"{self.path} (from {self.source}; not needed this run)"
+        # Not used (cached token, fixture, dry run with a valid token): preview
+        # the search so a later sign-in holds no surprises. Never fatal here.
+        try:
+            path, directory = find_client_secrets(self.search_dirs)
+        except UsageError as e:
+            return f"not needed this run; a sign-in would fail: {e}"
+        return f"not needed this run; would use {path} (found in {directory})"
+
+
+def get_credentials(
+    client_secrets: Union[str, Callable[[], str]], token_path: str, open_browser: bool = True, auth_port: int = 0
+):
+    """``client_secrets`` is a path, or a callable returning one (a
+    ClientSecretsLocator) that is only called if the OAuth flow must run."""
     from google.auth.exceptions import RefreshError
     from google.auth.transport.requests import Request
     from google.oauth2.credentials import Credentials
@@ -893,6 +982,8 @@ def get_credentials(client_secrets: str, token_path: str, open_browser: bool = T
             return creds
         except RefreshError as e:
             print(f"token refresh failed ({e}); re-authorising", file=sys.stderr)
+    if callable(client_secrets):
+        client_secrets = client_secrets()
     if not os.path.exists(client_secrets):
         raise UsageError(
             f"OAuth client secrets not found at {client_secrets!r}; see README "
@@ -911,7 +1002,9 @@ def get_credentials(client_secrets: str, token_path: str, open_browser: bool = T
     return creds
 
 
-def build_youtube(client_secrets: str, token_path: str, open_browser: bool = True, auth_port: int = 0):
+def build_youtube(
+    client_secrets: Union[str, Callable[[], str]], token_path: str, open_browser: bool = True, auth_port: int = 0
+):
     """Authenticate and build the real ``youtube`` v3 resource.
 
     The only place (with get_credentials) that imports the Google libraries,
@@ -930,7 +1023,11 @@ def build_youtube(client_secrets: str, token_path: str, open_browser: bool = Tru
 
 
 def fetch_from_api(
-    client_secrets: str, token_path: str, open_browser: bool = True, youtube=None, auth_port: int = 0
+    client_secrets: Union[str, Callable[[], str]],
+    token_path: str,
+    open_browser: bool = True,
+    youtube=None,
+    auth_port: int = 0,
 ) -> List[Channel]:
     """Fetch via the API. ``youtube`` injects a ready resource (tests use a
     fake); without it the real one is built, which authenticates first."""
@@ -1087,25 +1184,40 @@ def unknown_env_keys(values: Dict[str, str]) -> List[str]:
 @dataclass
 class Settings:
     output_dir: str
-    client_secrets: str
+    client_secrets: Optional[str]  # None: search client_secrets_search when a sign-in needs it
     token_path: str
     env_file: Optional[str]
     sources: Dict[str, str]  # setting name -> where its value came from
     unknown_keys: List[str] = field(default_factory=list)  # env-file keys we don't read
+    client_secrets_search: Tuple[str, ...] = ()  # cwd, then the executable's dir (deduplicated)
+
+
+def client_secrets_search_dirs(script_dir: str, cwd: Optional[str] = None) -> Tuple[str, ...]:
+    """Where the built-in client secrets default looks: the cwd, then the
+    executable's directory. The same directory (after symlinks) is listed once."""
+    dirs: List[str] = []
+    for directory in (cwd if cwd is not None else os.getcwd(), script_dir):
+        directory = os.path.abspath(directory)
+        if all(os.path.realpath(directory) != os.path.realpath(seen) for seen in dirs):
+            dirs.append(directory)
+    return tuple(dirs)
 
 
 def resolve_settings(args, environ=None, script_dir: Optional[str] = None) -> Settings:
     """Precedence per setting: CLI flag > process env var > env file > built-in default.
 
-    Empty values (``EYS_OUTPUT_DIR=``) count as unset at every layer.
+    Empty values (``EYS_OUTPUT_DIR=``) count as unset at every layer. The
+    client secrets default is None plus the directories to search; the search
+    itself waits for a sign-in that needs the file (ClientSecretsLocator).
     """
     environ = environ if environ is not None else os.environ
+    script_dir = script_dir if script_dir is not None else default_script_dir()
     env_file = find_env_file(getattr(args, "env_file", None), environ, script_dir)
     file_values = load_env_file(env_file, environ)
 
     sources: Dict[str, str] = {}
 
-    def pick(name: str, flag_value: Optional[str], key: str, default: str) -> str:
+    def pick(name: str, flag_value: Optional[str], key: str, default: Optional[str]) -> Optional[str]:
         # File values were already expanded/anchored by the parser (and a
         # 'single-quoted' value must stay literal), so only the flag and the
         # process env get ~/$HOME expansion here.
@@ -1122,11 +1234,12 @@ def resolve_settings(args, environ=None, script_dir: Optional[str] = None) -> Se
 
     return Settings(
         output_dir=pick("output-dir", args.output_dir, ENV_OUTPUT_DIR, "."),
-        client_secrets=pick("client-secrets", args.client_secrets, ENV_CLIENT_SECRETS, "client_secret.json"),
+        client_secrets=pick("client-secrets", args.client_secrets, ENV_CLIENT_SECRETS, None),
         token_path=pick("token", args.token, ENV_TOKEN_PATH, default_token_path(environ)),
         env_file=env_file,
         sources=sources,
         unknown_keys=unknown_env_keys(file_values),
+        client_secrets_search=client_secrets_search_dirs(script_dir),
     )
 
 
@@ -1194,7 +1307,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--client-secrets",
         default=None,
-        help=f"OAuth Desktop client JSON (default: ${ENV_CLIENT_SECRETS}, else client_secret.json)",
+        help=f"OAuth Desktop client JSON (default: ${ENV_CLIENT_SECRETS}, else the one {CLIENT_SECRETS_GLOB} "
+        "file in the current directory, else in the executable's directory; several in one place is an error)",
     )
     p.add_argument(
         "--token",
@@ -1277,6 +1391,9 @@ def main(
         keys = ", ".join(settings.unknown_keys)
         print(f"warning: {settings.env_file}: ignoring unknown key(s): {keys}", file=sys.stderr)
     out_dir = settings.output_dir
+    client_secrets = ClientSecretsLocator(
+        settings.client_secrets, settings.sources["client-secrets"], settings.client_secrets_search
+    )
     if os.path.exists(out_dir) and not os.path.isdir(out_dir):
         print(f"error: output dir {out_dir!r} exists and is not a directory", file=sys.stderr)
         return 2
@@ -1303,7 +1420,7 @@ def main(
             channels = load_json_channels(args.from_json)
         else:
             channels = fetch_from_api(
-                settings.client_secrets,
+                client_secrets,
                 settings.token_path,
                 not args.no_browser,
                 youtube=youtube,
@@ -1383,10 +1500,10 @@ def main(
     elif args.dry_run and not os.path.isdir(out_dir):
         note = ", does not exist yet; would be created"
     print(f"output dir: {os.path.abspath(out_dir)} (from {settings.sources['output-dir']}{note})")
+    print(f"client secrets: {client_secrets.describe()}")
     print(f"fetched {len(channels)} subscriptions")
     print(format_summary(result, args.dry_run, show_moved=args.apply_overrides))
     if args.verbose:
-        print(f"  client secrets: {settings.client_secrets} (from {settings.sources['client-secrets']})")
         print(f"  token: {settings.token_path} (from {settings.sources['token']})")
         for cat in CATEGORIES:
             s = result.summary[cat]

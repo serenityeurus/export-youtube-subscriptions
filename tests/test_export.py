@@ -784,7 +784,7 @@ class SettingsPrecedenceTests(unittest.TestCase):
             settings = self.resolve(script_dir=empty)
         self.assertEqual(settings.env_file, None)
         self.assertEqual(settings.output_dir, ".")
-        self.assertEqual(settings.client_secrets, "client_secret.json")
+        self.assertIsNone(settings.client_secrets)  # #23: searched for lazily, see Issue23 tests
         self.assertEqual(
             settings.token_path, os.path.join(self.env["HOME"], ".config", "export-youtube-subscriptions", "token.json")
         )
@@ -1507,8 +1507,12 @@ class Issue4CliTests(unittest.TestCase):
             argv = ("--output-dir", tmp_dir, "--from-json", self.fixture(subs), "--date", TODAY)
             code, out, err = self.run_cli(*argv, "--dry-run")
             self.assertEqual((code, err), (0, ""))
+            lines = out.splitlines()
+            # #23: the client secrets line previews a search of the cwd, whose
+            # contents depend on where the tests run; only its prefix is fixed.
+            self.assertTrue(lines[2].startswith("client secrets: not needed this run"), lines[2])
             self.assertEqual(
-                out.splitlines(),
+                lines[:2] + lines[3:],
                 [
                     "env file: none",
                     f"output dir: {os.path.abspath(tmp_dir)} (from --output-dir)",
@@ -3086,6 +3090,232 @@ class Issue20RereadBeforeWriteTests(unittest.TestCase):
             self.assert_clean_write_error(code, out, err, musicians)
             self.assertEqual(_read_bytes(musicians), self.MUSICIANS.encode())
             self.assertEqual(self.tmp_files(directory), [])
+
+
+GOOGLE_NAME = "client_secret_123-abc.apps.googleusercontent.com.json"
+
+
+class Issue23FindClientSecretsTests(unittest.TestCase):
+    """#23: with no explicit path, use the one ``*client_secret*.json`` in the
+    cwd, else in the executable's directory; never guess between several."""
+
+    READONLY = Issue4AuthTests.READONLY
+
+    def setUp(self):
+        self._sandbox = tempfile.TemporaryDirectory()
+        self.addCleanup(self._sandbox.cleanup)
+        self.sandbox = os.path.realpath(self._sandbox.name)  # macOS /var -> /private/var
+        self.cwd = os.path.join(self.sandbox, "cwd")
+        self.bin = os.path.join(self.sandbox, "bin")
+        os.makedirs(self.cwd)
+        os.makedirs(self.bin)
+        old_cwd = os.getcwd()
+        os.chdir(self.cwd)
+        self.addCleanup(os.chdir, old_cwd)
+        self.token = os.path.join(self.sandbox, "config", "token.json")
+
+    def secrets(self, directory, name=GOOGLE_NAME):
+        path = os.path.join(directory, name)
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump({"installed": {"client_id": "fake"}}, handle)
+        return path
+
+    def install(self, google):
+        patcher = mock.patch.dict(sys.modules, google.modules())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return google
+
+    def run_cli(self, *argv, environ=None, youtube=None):
+        environ = environ if environ is not None else {"HOME": os.path.join(self.sandbox, "home")}
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = eys.main(
+                ["--output-dir", os.path.join(self.sandbox, "out"), "--date", TODAY, "--token", self.token, *argv],
+                environ=environ,
+                script_dir=self.bin,
+                youtube=youtube,
+            )
+        return code, out.getvalue(), err.getvalue()
+
+    # ---- find_client_secrets(): the search itself --------------------------
+
+    def test_one_match_in_cwd(self):
+        path = self.secrets(self.cwd)
+        self.assertEqual(eys.find_client_secrets([self.cwd, self.bin]), (path, self.cwd))
+
+    def test_one_match_in_executable_dir_only(self):
+        path = self.secrets(self.bin)
+        self.assertEqual(eys.find_client_secrets([self.cwd, self.bin]), (path, self.bin))
+
+    def test_cwd_wins_over_executable_dir(self):
+        in_cwd = self.secrets(self.cwd, "client_secret.json")
+        self.secrets(self.bin)
+        self.secrets(self.bin, "other_client_secret.json")  # several there must not matter
+        self.assertEqual(eys.find_client_secrets([self.cwd, self.bin]), (in_cwd, self.cwd))
+
+    def test_name_only_has_to_contain_client_secret_and_end_in_json(self):
+        path = self.secrets(self.cwd, "my-client_secret-copy.json")
+        for decoy in ("client_secret.json.bak", "client_secret.txt", "secret.json", "client-secret.json"):
+            self.secrets(self.cwd, decoy)
+        os.makedirs(os.path.join(self.cwd, "client_secret_dir.json"))  # a directory is not a match
+        self.assertEqual(eys.find_client_secrets([self.cwd]), (path, self.cwd))
+
+    def test_several_matches_is_usage_error_listing_all(self):
+        first = self.secrets(self.cwd, "client_secret.json")
+        second = self.secrets(self.cwd)
+        with self.assertRaises(eys.UsageError) as caught:
+            eys.find_client_secrets([self.cwd, self.bin])
+        message = str(caught.exception)
+        for expected in (first, second, "EYS_CLIENT_SECRETS", "--client-secrets"):
+            self.assertIn(expected, message)
+
+    def test_no_match_names_both_directories(self):
+        with self.assertRaises(eys.UsageError) as caught:
+            eys.find_client_secrets([self.cwd, self.bin])
+        message = str(caught.exception)
+        self.assertIn("client secrets not found", message)
+        self.assertIn(self.cwd, message)
+        self.assertIn(self.bin, message)
+
+    def test_missing_directory_counts_as_no_match(self):
+        path = self.secrets(self.bin)
+        missing = os.path.join(self.sandbox, "gone")
+        self.assertEqual(eys.find_client_secrets([missing, self.bin]), (path, self.bin))
+
+    # ---- settings: precedence unchanged, default searched later -------------
+
+    def test_default_records_cwd_then_executable_dir(self):
+        args = eys.build_parser().parse_args([])
+        settings = eys.resolve_settings(args, {"HOME": self.sandbox}, self.bin)
+        self.assertIsNone(settings.client_secrets)
+        self.assertEqual(settings.sources["client-secrets"], "default")
+        self.assertEqual(settings.client_secrets_search, (self.cwd, self.bin))
+
+    def test_same_cwd_and_executable_dir_is_searched_once(self):
+        args = eys.build_parser().parse_args([])
+        settings = eys.resolve_settings(args, {"HOME": self.sandbox}, self.cwd)
+        self.assertEqual(settings.client_secrets_search, (self.cwd,))
+
+    def test_resolving_settings_does_not_search(self):
+        self.secrets(self.cwd)
+        self.secrets(self.cwd, "client_secret.json")  # would be an error if searched now
+        args = eys.build_parser().parse_args([])
+        settings = eys.resolve_settings(args, {"HOME": self.sandbox}, self.bin)
+        self.assertIsNone(settings.client_secrets)
+
+    # ---- through main(): lazy, never replaces an explicit path --------------
+
+    def test_cli_uses_the_found_file_and_says_where(self):
+        path = self.secrets(self.cwd)
+        google = self.install(FakeGoogle(resource=FakeYouTube(2)))
+        code, out, err = self.run_cli("--no-browser")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn(("flow", path, self.READONLY), google.calls)
+        self.assertIn(f"client secrets: {path} (found in {self.cwd})", out)
+
+    def test_cli_uses_executable_dir_when_cwd_has_none(self):
+        path = self.secrets(self.bin)
+        google = self.install(FakeGoogle(resource=FakeYouTube(1)))
+        code, out, _ = self.run_cli()
+        self.assertEqual(code, 0)
+        self.assertIn(("flow", path, self.READONLY), google.calls)
+        self.assertIn(f"client secrets: {path} (found in {self.bin})", out)
+
+    def test_cli_several_matches_exits_2_listing_them(self):
+        first = self.secrets(self.cwd, "client_secret.json")
+        second = self.secrets(self.cwd)
+        google = self.install(FakeGoogle(resource=FakeYouTube(1)))
+        code, _, err = self.run_cli()
+        self.assertEqual(code, 2)
+        self.assertIn(first, err)
+        self.assertIn(second, err)
+        self.assertNotIn("flow", google.names())
+        self.assertFalse(os.path.exists(os.path.join(self.sandbox, "out")))
+
+    def test_cli_no_match_exits_2_naming_both_dirs(self):
+        self.install(FakeGoogle(resource=FakeYouTube(1)))
+        code, _, err = self.run_cli()
+        self.assertEqual(code, 2)
+        self.assertIn("client secrets not found", err)
+        self.assertIn(self.cwd, err)
+        self.assertIn(self.bin, err)
+
+    def test_explicit_missing_path_is_not_replaced_by_discovery(self):
+        self.secrets(self.cwd)
+        missing = os.path.join(self.sandbox, "nope.json")
+        for argv, environ in (
+            (["--client-secrets", missing], None),
+            ([], {"HOME": self.sandbox, "EYS_CLIENT_SECRETS": missing}),
+        ):
+            with self.subTest(argv=argv):
+                google = self.install(FakeGoogle(resource=FakeYouTube(1)))
+                code, _, err = self.run_cli(*argv, environ=environ)
+                self.assertEqual(code, 2)
+                self.assertIn(f"client secrets not found at {missing!r}", err)
+                self.assertNotIn("flow", google.names())
+
+    def test_env_var_beats_discovery(self):
+        self.secrets(self.cwd)
+        chosen = self.secrets(self.sandbox, "picked.json")
+        google = self.install(FakeGoogle(resource=FakeYouTube(1)))
+        code, out, _ = self.run_cli(environ={"HOME": self.sandbox, "EYS_CLIENT_SECRETS": chosen})
+        self.assertEqual(code, 0)
+        self.assertIn(("flow", chosen, self.READONLY), google.calls)
+        self.assertIn(f"client secrets: {chosen} (from $EYS_CLIENT_SECRETS)", out)
+
+    def test_valid_token_and_no_client_file_still_works(self):
+        os.makedirs(os.path.dirname(self.token))
+        with open(self.token, "w", encoding="utf-8") as handle:
+            handle.write("{}")
+        google = self.install(FakeGoogle(cached=FakeCreds(valid=True), resource=FakeYouTube(1)))
+        code, out, err = self.run_cli()
+        self.assertEqual((code, err), (0, ""))
+        self.assertNotIn("flow", google.names())
+        self.assertIn("client secrets: not needed this run", out)
+
+    def test_valid_token_with_several_files_still_works(self):
+        # Lazy means the ambiguity only matters when a sign-in needs the file.
+        os.makedirs(os.path.dirname(self.token))
+        with open(self.token, "w", encoding="utf-8") as handle:
+            handle.write("{}")
+        self.secrets(self.cwd)
+        self.secrets(self.cwd, "client_secret.json")
+        self.install(FakeGoogle(cached=FakeCreds(valid=True), resource=FakeYouTube(1)))
+        code, out, _ = self.run_cli()
+        self.assertEqual(code, 0)
+        self.assertIn("client secrets: not needed this run", out)
+        self.assertIn("several", out)
+
+    def test_dry_run_shows_the_file_that_would_be_used(self):
+        path = self.secrets(self.bin)
+        code, out, _ = self.run_cli("--dry-run", youtube=FakeYouTube(1))
+        self.assertEqual(code, 0)
+        self.assertIn(f"client secrets: not needed this run; would use {path} (found in {self.bin})", out)
+
+    def test_help_describes_the_search(self):
+        out = io.StringIO()
+        with redirect_stdout(out), self.assertRaises(SystemExit):
+            eys.build_parser().parse_args(["--help"])
+        self.assertIn("*client_secret*.json", " ".join(out.getvalue().split()))
+
+
+class Issue23DocsTests(unittest.TestCase):
+    def read(self, name):
+        with open(os.path.join(REPO_DIR, name), encoding="utf-8") as handle:
+            return handle.read()
+
+    def test_gitignore_covers_google_and_prefixed_names(self):
+        patterns = self.read(".gitignore").splitlines()
+        self.assertIn("*client_secret*.json", patterns)
+
+    def test_readme_and_env_example_document_the_search(self):
+        for name in ("README.md", "export-youtube-subscriptions.env.example"):
+            with self.subTest(name=name):
+                text = " ".join(self.read(name).split())
+                self.assertIn("EYS_CLIENT_SECRETS", text)
+                self.assertIn("*client_secret*.json", text)
+                self.assertIn("several", text)
 
 
 if __name__ == "__main__":

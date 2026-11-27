@@ -9,7 +9,7 @@ dist/
 build/
 
 # OAuth secrets / tokens: never commit
-client_secret*.json
+*client_secret*.json
 token.json
 *.token.json
 

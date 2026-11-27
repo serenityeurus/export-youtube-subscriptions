@@ -24,9 +24,11 @@ You can run it again at any time. New subscriptions are added to the end of the 
      Testing-mode refresh tokens expire after about 7 days. When that happens the tool runs the browser sign-in again. Publish the app to stop this.
 4. Go to **APIs & Services → Credentials → Create credentials → OAuth client ID**:
    - Application type: **Desktop app**.
-   - Download the JSON and save it as `client_secret.json` in the directory you run the tool from, or pass `--client-secrets PATH`.
+   - Download the JSON. Leave it in the directory you run the tool from, or next to the executable (the repo checkout); the name Google gives it (`client_secret_<id>.apps.googleusercontent.com.json`) is fine. Or set `EYS_CLIENT_SECRETS` / pass `--client-secrets PATH`.
 
-Keep `client_secret.json` and the token private. `.gitignore` already excludes `client_secret*.json` and `token.json`.
+**How the client file is found.** An explicit path wins: `--client-secrets`, then `$EYS_CLIENT_SECRETS`, then `EYS_CLIENT_SECRETS` in the env file. An explicit path that does not exist is an error (exit 2); the tool never falls back to searching. Without one, the tool looks for a file whose name matches `*client_secret*.json`, first in the current directory, then in the directory of the executable (symlinks resolved). The first directory with a match wins. If that directory holds several matches, the run exits 2 and lists them; set `EYS_CLIENT_SECRETS` or pass `--client-secrets` to choose one. The tool never guesses. With no match in either directory, the error names both. The search runs only when a sign-in needs the file, so a run with a valid cached token works without it. Every run prints which file it used and where it came from (`found in <dir>`), or the file a sign-in would use.
+
+Keep the client file and the token private. `.gitignore` already excludes `*client_secret*.json` and `token.json`.
 
 ## Usage
 
@@ -48,7 +50,7 @@ On the first run, a browser opens for Google sign-in. The token is cached at `~/
 | Option | Default | Meaning |
 |---|---|---|
 | `--output-dir DIR` | `$EYS_OUTPUT_DIR`, else `.` | Where `musicians.md`, `youtubers.md` and `overrides.txt` live. Created if missing |
-| `--client-secrets PATH` | `$EYS_CLIENT_SECRETS`, else `client_secret.json` | OAuth Desktop client JSON |
+| `--client-secrets PATH` | `$EYS_CLIENT_SECRETS`, else the one `*client_secret*.json` in the current directory, else next to the executable (see [Google Cloud setup](#google-cloud-setup-one-time)) | OAuth Desktop client JSON |
 | `--token PATH` | `$EYS_TOKEN_PATH`, else `~/.config/export-youtube-subscriptions/token.json` | Cached OAuth token |
 | `--env-file PATH` | see [Env file](#env-file) | Settings file to read |
 | `--no-browser` | off | Print the auth URL instead of opening a browser |
@@ -77,11 +79,12 @@ Open the printed URL in the laptop's browser and sign in. The redirect to `local
 
 If the port is already in use on the host, the run exits with code 1 and an error ending in `Address already in use`. Pick another port and use it on both sides of the tunnel: in `ssh -L` and in `--auth-port`.
 
-Every run prints which env file was loaded, the resolved output directory and where it came from, then a summary for each file, for example:
+Every run prints which env file was loaded, the resolved output directory and where it came from, the OAuth client file, then a summary for each file, for example:
 
 ```
 env file: /Users/jay/.config/export-youtube-subscriptions/export-youtube-subscriptions.env
 output dir: /Users/jay/notes/pages (from EYS_OUTPUT_DIR in /Users/jay/.config/export-youtube-subscriptions/export-youtube-subscriptions.env)
+client secrets: /Users/jay/repos/export-youtube-subscriptions/client_secret_123-abc.apps.googleusercontent.com.json (found in /Users/jay/repos/export-youtube-subscriptions)
 fetched 7 subscriptions
 musicians.md: 5 channels, +2 added, 0 newly missing, 0 still missing, 0 restored, 0 renamed
 youtubers.md: 3 channels, +0 added, 1 newly missing, 0 still missing, 0 restored, 0 renamed
@@ -99,7 +102,7 @@ Exit codes:
   - an existing `musicians.md` or `youtubers.md` can't be read (permissions, a directory, not UTF-8). This is checked before the fetch, so it costs no API quota and opens no sign-in;
   - a `--from-json` fixture that is missing, isn't JSON or has the wrong shape;
   - the Google client libraries are not installed (the message says how to install them);
-  - missing or invalid OAuth client secrets (no file, or not a Desktop-app client JSON) when a sign-in is needed;
+  - missing or invalid OAuth client secrets (no file, several `*client_secret*.json` files in the directory searched, or not a Desktop-app client JSON) when a sign-in is needed;
   - a safety guard tripped: the empty-list guard (see [Safety](#safety)) or the drop guard (below);
   - a file can't be written, including an existing file that became unreadable or not UTF-8 during the sign-in (each file is read again just before the write).
 
@@ -132,7 +135,7 @@ cp export-youtube-subscriptions.env.example export-youtube-subscriptions.env
 | Key | Default for | Built-in default |
 |---|---|---|
 | `EYS_OUTPUT_DIR` | `--output-dir` | current directory |
-| `EYS_CLIENT_SECRETS` | `--client-secrets` | `client_secret.json` |
+| `EYS_CLIENT_SECRETS` | `--client-secrets` | the one `*client_secret*.json` in the current directory, else next to the executable; several in one directory is an error |
 | `EYS_TOKEN_PATH` | `--token` | `~/.config/export-youtube-subscriptions/token.json` |
 
 **Which file is read.** The first one found, and only that one:
