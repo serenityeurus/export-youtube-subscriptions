@@ -1,0 +1,32 @@
+# export-youtube-subscriptions on a built-in schedule. See README "Docker".
+# Copy this file as compose.yaml into the directory that holds config/ and
+# data/ (not the checkout), edit it, then: docker compose up -d
+services:
+  export-youtube-subscriptions:
+    # Built locally with `make docker-build`; never pulled from or pushed to a registry.
+    image: export-youtube-subscriptions:local
+    pull_policy: never
+    restart: unless-stopped
+    # Cap docker logs on disk (3 x 10 MB). json-file is named because these
+    # options don't fit every log driver (journald, for one, rejects them).
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    # The image runs as 1000:1000. If ./data and ./config belong to another
+    # user, set theirs (`id -u`, `id -g`); use the same for the auth run.
+    # user: "1000:1000"
+    environment:
+      EYS_CRON_SCHEDULE: "0 6 * * *" # minute hour day month weekday, in TZ
+      TZ: "UTC" # e.g. Europe/Berlin, America/New_York
+      EYS_RUN_ON_START: "0" # 1: also run once when the container starts
+      # Only when ./config holds several *client_secret*.json files:
+      # EYS_CLIENT_SECRETS: /config/client_secret_123-abc.apps.googleusercontent.com.json
+    volumes:
+      # client_secret*.json, token.json (written by the auth run), and an
+      # optional export-youtube-subscriptions.env with the tool's settings.
+      - ./config:/config
+      # musicians.md, youtubers.md, overrides.txt. Point it at your notes,
+      # e.g. /home/you/notes/pages:/data
+      - ./data:/data

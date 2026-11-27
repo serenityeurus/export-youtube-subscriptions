@@ -76,7 +76,7 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 
 Always start the tool as `.venv/bin/python export-youtube-subscriptions`. `./export-youtube-subscriptions` still goes through the uv shebang and fails with `env: uv: No such file or directory` when uv is not installed. `requirements.txt` lists the same libraries as the inline block. To update them later: `.venv/bin/pip install -U -r requirements.txt`.
 
-Docker: a container image is planned in #26; its section will be linked here.
+To run it in a container on a built-in schedule instead, see [Docker](#docker).
 
 On the first run, a browser opens for Google sign-in. The token is cached at `~/.config/export-youtube-subscriptions/token.json` (or `$XDG_CONFIG_HOME/...`) with mode `600`. Use `--token PATH` to change the location.
 
@@ -278,6 +278,112 @@ Apart from a failed write (exit `2`), a failed run writes nothing, so the files 
 - `2`: a setting, file or safety guard refused the run, or a file could not be written. The `error:` line says which; fix it, then run the job's command once by hand to check.
 - `69` with `flock: failed to execute ...: No such file or directory`, or `127` without `flock`: a path in the job is wrong, often uv's. Compare it with `command -v uv`.
 
+## Docker
+
+The image runs the tool on a built-in schedule. It is built locally and is not published to any registry.
+
+- Base `python:3.12-slim`, with the libraries from `requirements.txt` (no uv). Only the YouTube API's discovery document is kept, which keeps the image at about 60 MB compressed.
+- Scheduler: [supercronic](https://github.com/aptible/supercronic), pinned in the `Dockerfile` (`SUPERCRONIC_VERSION`) and checked against a SHA-256 for amd64 and arm64 before it is installed. It runs without root, logs each job's output to stdout (`docker logs`), and stops cleanly on `docker stop`. A `run` also stops at once on `docker stop`: the entrypoint passes SIGTERM (and Ctrl-C) on to the tool, and so does the `EYS_RUN_ON_START` run, after which the container exits instead of starting the schedule. supercronic waits for a running job to finish, so a hung scheduled run delays `docker stop` until Docker sends SIGKILL at its timeout (10 s by default, `docker stop -t` or compose `stop_grace_period` to change it).
+- Runs as the non-root user `eys`, UID:GID `1000:1000` (see [File ownership](#file-ownership-uid-and-gid)).
+- Two volumes: `/config` holds the client file, `token.json` and an optional env file; `/data` holds the output files. The image sets `EYS_OUTPUT_DIR=/data` and `EYS_TOKEN_PATH=/config/token.json`.
+- Client file: the entrypoint runs the tool from `/config`, so the default search finds the one `*client_secret*.json` there (the second place searched, `/app`, has none). `EYS_CLIENT_SECRETS` is not set by the image. Set it, for example `EYS_CLIENT_SECRETS=/config/client_secret_123-abc.apps.googleusercontent.com.json`, only when `/config` holds several client files.
+- Every scheduled run and every `run` uses `--non-interactive` with `EYS_NON_INTERACTIVE=1`: a token that needs a sign-in makes the run exit `3` at once, and the error shows in the logs. Only `auth` is interactive.
+
+| Mode | What it does |
+|---|---|
+| `cron [ARGS...]` (default) | Writes a crontab from `EYS_CRON_SCHEDULE`, checks it, and runs supercronic in the foreground. Each scheduled run is `run ARGS...` |
+| `run [ARGS...]` | One non-interactive run now. `ARGS` go to the tool, for example `run --dry-run -v`. `run --help` prints the tool's options |
+| `auth [ARGS...]` | Interactive sign-in: `--no-browser --auth-port $EYS_AUTH_PORT`. Writes `/config/token.json`, then does a normal run |
+| `--help`, `-h` | Prints the modes, settings and examples (`docker run --rm export-youtube-subscriptions:local --help`) |
+
+| Setting (container environment) | Default | Meaning |
+|---|---|---|
+| `EYS_CRON_SCHEDULE` | `0 6 * * *` | Schedule in `TZ`: exactly 5 fields (minute, hour, day of month, month, day of week), or `@daily` etc. See [Change the schedule and timezone](#change-the-schedule-and-timezone) |
+| `TZ` | `UTC` | Timezone for the schedule and for the dates in markers. tzdata is in the image; `cron` mode refuses a name not in `/usr/share/zoneinfo` |
+| `EYS_RUN_ON_START` | off | `1`/`true`/`yes`/`on`: run once at container start, then follow the schedule. A failed start run is logged and the schedule still starts |
+| `EYS_AUTH_PORT` | `8765` | Port that receives Google's sign-in redirect in `auth` mode |
+
+Set these in the container's environment (`environment:` in compose, `docker run -e`), not in the tool's env file, which warns about keys it doesn't know. An `export-youtube-subscriptions.env` in `/config` is read when present (the entrypoint sets `EYS_ENV_FILE` to it). The image's own `EYS_OUTPUT_DIR` and `EYS_TOKEN_PATH` are real environment variables, so they beat the values in that file (see [Env file](#env-file)).
+
+### Build
+
+```sh
+cd ~/repos/export-youtube-subscriptions
+make docker-build    # docker build -t export-youtube-subscriptions:local .
+```
+
+The `Dockerfile` downloads supercronic for the build's architecture (`TARGETARCH`, amd64 or arm64; any other fails the build). To build both at once: `docker buildx build --platform linux/amd64,linux/arm64 -t export-youtube-subscriptions:local .`. `make docker-smoke` builds a throwaway image and checks it end to end (about 80 s, no calls to Google; see [Development](#development)).
+
+### First sign-in: `auth`
+
+Keep the container's files outside the checkout, in a directory of your own. `config/` gets the OAuth client file from [Google Cloud setup](#google-cloud-setup-one-time):
+
+```sh
+mkdir -p ~/export-youtube-subscriptions-docker/config ~/export-youtube-subscriptions-docker/data
+cp ~/Downloads/client_secret_*.json ~/export-youtube-subscriptions-docker/config/
+cd ~/export-youtube-subscriptions-docker
+docker run -it --rm -p 127.0.0.1:8765:8765 -v "$PWD/config:/config" -v "$PWD/data:/data" export-youtube-subscriptions:local auth
+```
+
+The container prints `Please visit this URL to authorize this application: https://accounts.google.com/...`. Open that URL in a browser on the same machine, choose your Google account and allow read-only access to YouTube. Google then redirects the browser to `http://localhost:8765/`, which goes through the published port into the container, and the page says "The authentication flow has completed". The container writes `config/token.json` (mode `600`), does a normal run into `data/`, prints the summary and exits.
+
+- Publish the port with the same number on both sides, because the redirect URL names the port the tool listens on. `127.0.0.1:` keeps it off your network. If 8765 is taken, use another one in both places: `-e EYS_AUTH_PORT=8766 -p 127.0.0.1:8766:8766`.
+- Docker on a headless host: on your laptop run `ssh -L 8765:localhost:8765 <host>`, run the same `docker run -it ...` command in that session, and open the URL in the laptop's browser (as in [Headless sign-in](#headless-sign-in)).
+- Why the entrypoint relays the port: the tool's sign-in server listens on `127.0.0.1` inside the container, and a published port arrives on the container's network address instead, so with `-p` alone the browser would get an empty reply. In `auth` mode the entrypoint starts a small relay on the container's address and the same port, which forwards to `127.0.0.1`. It runs only in `auth` mode and stops with the container. If it finds no address to listen on, it prints `entrypoint: warning: sign-in relay listens on no address`, and the published port gets no answer.
+- Don't run `auth` with `--network host`: the relay would then listen on the host's network addresses, not just behind `-p 127.0.0.1:`.
+
+### Run on a schedule: `docker compose up -d`
+
+```sh
+cd ~/export-youtube-subscriptions-docker
+cp ~/repos/export-youtube-subscriptions/compose.example.yaml compose.yaml
+# edit compose.yaml: schedule, TZ, and point ./data at your notes if you like
+docker compose up -d
+docker compose logs -f    # Ctrl-C stops following, not the container
+```
+
+The first log line shows the schedule in use, for example `entrypoint: schedule '0 6 * * *' (TZ=UTC): /app/docker/entrypoint.sh run`. `restart: unless-stopped` brings it back after a reboot. To run once now, next to the schedule: `docker compose run --rm export-youtube-subscriptions run --dry-run -v` (drop `--dry-run` for a real run).
+
+### Change the schedule and timezone
+
+Edit `EYS_CRON_SCHEDULE` and `TZ` in `compose.yaml`, then run `docker compose up -d` again. It recreates the container with the new values. For example, `EYS_CRON_SCHEDULE: "30 7 * * 1-5"` with `TZ: "Europe/Berlin"` runs at 07:30 Berlin time on weekdays. The schedule is checked at start, and so is `TZ`. Allowed forms:
+
+- exactly 5 fields: minute, hour, day of month, month, day of week. Each field uses only digits, `*`, `,`, `/`, `-` and the names `JAN`…`DEC` and `SUN`…`SAT`, for example `0,30 */2 1-15 * MON-FRI`;
+- one of `@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily`, `@midnight`, `@hourly`;
+
+Anything else stops the container with exit `2` and an `entrypoint: error:` line (`docker compose logs`): a seconds or year field (supercronic's 6- and 7-field forms aren't accepted), a trailing comment, `?`, `L`, `W` or `#`, `@reboot`, `@every` (the pinned supercronic doesn't support it; write `0 */6 * * *` instead of `@every 6h`), a value supercronic rejects, a schedule for a date that never comes such as `0 0 31 2 *` (31 February) or `0 0 31 4,6,9,11 *` (the 31st of a 30-day month), and a `TZ` that isn't a zone name in the image. supercronic's own check accepts a never-firing schedule and then spins at 100% CPU, writing tens of MB of log lines a second, so the entrypoint asks supercronic for the first run time (`supercronic -debug`, stopped at once) and refuses a schedule that has none. When it is accepted, the log shows `entrypoint: first scheduled run at ...`. The schedule and the job share one crontab line, so without this check a stray word such as `* * * * * #daily` would become part of the command, and the export would never run while every run still logged `job succeeded`. A run never starts while the previous one is still going; supercronic waits and logs a warning.
+
+### Logs
+
+`docker compose logs` (or `docker logs <container>`) shows everything. supercronic writes one line per event, with the job's output as `msg="..."` and `channel=stdout` or `channel=stderr`. A good run ends with `msg="job succeeded"`. A failed one ends with `level=error msg="error running command: exit status N"`, where `N` is the tool's [exit code](#scheduled-runs---non-interactive). Alert on `exit status 3`. `compose.example.yaml` caps the log on disk at 3 files of 10 MB (`logging:`); with plain `docker run`, add `--log-opt max-size=10m --log-opt max-file=3`.
+
+```
+time="2026-11-27T06:00:00Z" level=info msg="fetched 412 subscriptions" channel=stdout ...
+time="2026-11-27T06:00:01Z" level=info msg="job succeeded" ...
+```
+
+### Token expiry and re-auth
+
+While the OAuth app is in **Testing**, Google expires the refresh token after about 7 days (see [Scheduled runs](#scheduled-runs---non-interactive)). From then on every scheduled run fails like this:
+
+```
+time="..." level=info msg="error: token refresh failed (...); the token needs a fresh interactive sign-in and --non-interactive is set (from --non-interactive); run once by hand: EYS_NON_INTERACTIVE=0 /usr/local/bin/python /app/export-youtube-subscriptions --output-dir /data ... --token /config/token.json" channel=stderr ...
+time="..." level=info msg="entrypoint: exit 3: sign in again with the auth mode, e.g. docker run -it --rm -p 127.0.0.1:8765:8765 -v <config dir>:/config -v <data dir>:/data <image> auth (README: Docker)" channel=stderr ...
+time="..." level=error msg="error running command: exit status 3" ...
+```
+
+The tool's `run once by hand:` command is meant for a shell inside the container. From the host, run the [first sign-in](#first-sign-in-auth) command again in the same directory, with the same `--user` if you set one. The scheduled container can keep running; it reads the new `token.json` on its next run. Publishing the OAuth app stops the weekly expiry.
+
+### File ownership (UID and GID)
+
+The container runs as UID:GID `1000:1000`, so it creates `musicians.md`, `youtubers.md` and `token.json` with that owner and needs write access to `/data` and `/config`.
+
+- Linux with bind mounts (`./data:/data`): if your user is UID 1000 (`id -u`), the files are yours. Otherwise run the container as yourself: `user: "1001:1001"` in `compose.yaml` (your `id -u` and `id -g`), and `--user "$(id -u):$(id -g)"` on the `auth` command. Both runs must use the same user, because `token.json` is mode `600`. Or give the directories to UID 1000: `sudo chown -R 1000:1000 data config`.
+- Named volumes (`data:/data`): Docker creates them owned by 1000, so they work as is.
+- Docker Desktop (macOS, Windows): files in bind mounts show up as your own user whatever the container's UID.
+
+Check with `ls -ln data config`: the owner columns are numeric.
+
 ## Env file
 
 Settings can live in `export-youtube-subscriptions.env`, so cron/launchd runs don't need flags. Start from the committed example; the real file is gitignored:
@@ -395,11 +501,14 @@ The tool uses the YouTube Data API v3 with the `youtube.readonly` scope. It call
 ## Development
 
 ```sh
-make ci     # lint (py_compile, plus ruff via uvx when available), offline unit tests, CLI smoke test
+make ci     # lint (py_compile, sh -n of the entrypoint, plus ruff via uvx when available), offline unit tests, CLI smoke test
 make test   # python3 -m unittest discover -s tests -v
+make docker-smoke   # local only, needs Docker: builds a throwaway image and checks it (see below)
 ```
 
 The tests use only the standard library and never touch the network. The Google client libraries are imported only when the tool actually authenticates or fetches. The YouTube API resource is injected, and a fake one is used in the tests. CI (`.forgejo/workflows/ci.yml`, image `node:22-bookworm`, which ships Python 3.11) runs `make ci` and needs no extra installs. Ruff is skipped there.
+
+`make docker-smoke` is not part of `make ci` (CI has no Docker). It builds a throwaway image from a copy of the files git tracks or would track, with fake secrets planted in that copy, so your real client file and token are never copied, and checks: nothing secret, no `.git` and no caches in the image; a non-root user; `--help`; `run --dry-run` and a real run from a `--from-json` fixture into an empty `/data` volume (files owned by 1000:1000); exit `3` without a token; bad schedules (also ones that would swallow the job, such as `* * * * * #x` and `* * * * * echo x`) never-firing schedules (`0 0 31 2 *`, `0 0 30 2 *`, `0 0 31 4,6,9,11 *`; each probe container is boxed in to 20 s with a 1 MB log cap and removed if it is still running), an unknown `TZ` and a `TZ` file that is not a zone (`leapseconds`) refused with exit `2`; `docker stop` ending a hung `run` with SIGTERM (exit `143`) at once, and ending the container during a hung `EYS_RUN_ON_START` run; and cron mode with `EYS_RUN_ON_START=1`, a `TZ` and a one-minute schedule. It never calls Google. Everything it creates is named `eys-smoke-<pid>-*` and removed when it ends, also on failure.
 
 Layout:
 
@@ -407,6 +516,7 @@ Layout:
 - `export-youtube-subscriptions`: the executable entry point, a uv script with inline dependencies.
 - `export-youtube-subscriptions.env.example`: documented settings template (copy to `export-youtube-subscriptions.env`).
 - `tests/test_export.py`: the tests.
+- `Dockerfile`, `.dockerignore`, `docker/entrypoint.sh`, `compose.example.yaml`: the container image (see [Docker](#docker)).
 
 ## License
 

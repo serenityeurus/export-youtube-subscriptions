@@ -1,0 +1,20 @@
+# Allowlist: the build context is only what the image needs.
+*
+!export-youtube-subscriptions
+!export_youtube_subscriptions.py
+!requirements.txt
+!docker/entrypoint.sh
+
+# Never in the image, even if an allow rule above is widened later
+# (later rules win): OAuth secrets, tokens, env files, git, caches.
+**/*client_secret*.json
+**/token.json
+**/*.token.json
+**/*.env
+**/.git
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+**/.ruff_cache
+**/.venv
+tests

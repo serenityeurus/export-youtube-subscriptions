@@ -3873,5 +3873,153 @@ class Issue25DocsTests(unittest.TestCase):
         self.assertIn("LaunchDaemon", launchd)
 
 
+
+class Issue26DockerDocsTests(unittest.TestCase):
+    """README "Docker": the commands and defaults it states match the image files."""
+
+    @classmethod
+    def setUpClass(cls):
+        def read(name):
+            with open(os.path.join(REPO_DIR, name), encoding="utf-8") as handle:
+                return handle.read()
+
+        cls.readme = read("README.md")
+        cls.dockerfile = read("Dockerfile")
+        cls.entrypoint = read(os.path.join("docker", "entrypoint.sh"))
+        cls.compose = read("compose.example.yaml")
+        cls.makefile = read("Makefile")
+        start = cls.readme.index("\n## Docker\n")
+        cls.docker = cls.readme[start:cls.readme.index("\n## ", start + 1)]
+
+    def test_forward_note_became_a_link(self):
+        self.assertNotIn("planned in #26", self.readme)
+        self.assertIn("see [Docker](#docker)", self.readme)
+
+    def test_auth_command_is_exact_and_matches_the_defaults(self):
+        command = (
+            'docker run -it --rm -p 127.0.0.1:8765:8765 -v "$PWD/config:/config" -v "$PWD/data:/data" '
+            "export-youtube-subscriptions:local auth"
+        )
+        self.assertIn(command, self.docker)
+        self.assertIn("DefaultAuthPort=8765", self.entrypoint)
+        self.assertIn("--no-browser --auth-port", self.entrypoint)
+        # The image name in the README is the one make docker-build and compose use.
+        self.assertIn("DOCKER_IMAGE ?= export-youtube-subscriptions:local", self.makefile)
+        self.assertIn("image: export-youtube-subscriptions:local", self.compose)
+        self.assertIn("http://localhost:8765/", self.docker)  # the browser step
+
+    def test_schedule_tz_logs_and_compose(self):
+        for expected in (
+            "docker compose up -d",
+            "docker compose logs",
+            "`EYS_CRON_SCHEDULE`",
+            "`TZ`",
+            "`EYS_RUN_ON_START`",
+            'msg="job succeeded"',
+            "exit status 3",
+        ):
+            self.assertIn(expected, self.docker)
+        self.assertIn("| `EYS_CRON_SCHEDULE` | `0 6 * * *` |", self.docker)
+        self.assertIn("DefaultSchedule='0 6 * * *'", self.entrypoint)
+        self.assertIn('EYS_CRON_SCHEDULE: "0 6 * * *"', self.compose)
+
+    def test_modes_in_the_table_are_the_entrypoint_modes(self):
+        for mode in ("cron", "run", "auth"):
+            self.assertIn(f"| `{mode} [ARGS...]`", self.docker)
+            self.assertRegex(self.entrypoint, rf"(?m)^{mode}\)$")
+        self.assertRegex(self.entrypoint, r"(?m)^-h \| --help \| help\)$")
+        self.assertIn('CMD ["cron"]', self.dockerfile)
+
+    def test_token_caveat_and_reauth(self):
+        self.assertIn("about 7 days", self.docker)
+        self.assertIn("### Token expiry and re-auth", self.docker)
+        self.assertIn("[first sign-in](#first-sign-in-auth)", self.docker)
+
+    def test_paths_and_client_file_discovery_match_the_image(self):
+        self.assertIn("EYS_OUTPUT_DIR=/data", self.dockerfile)
+        self.assertIn("EYS_TOKEN_PATH=/config/token.json", self.dockerfile)
+        self.assertIn("`EYS_TOKEN_PATH=/config/token.json`", self.docker)
+        # The README says discovery works because the tool runs in /config and
+        # EYS_CLIENT_SECRETS is left unset by the image.
+        self.assertIn("runs the tool from `/config`", self.docker)
+        self.assertNotRegex(self.dockerfile, r"(?m)^\s*(ENV\s+)?EYS_CLIENT_SECRETS=")
+        self.assertRegex(self.entrypoint, r"(?m)^cd /config$")
+
+    def test_file_ownership_uid_gid(self):
+        self.assertIn("### File ownership (UID and GID)", self.docker)
+        self.assertIn("UID:GID `1000:1000`", self.docker)
+        self.assertIn('--user "$(id -u):$(id -g)"', self.docker)
+        self.assertIn("USER 1000:1000", self.dockerfile)
+        self.assertIn("useradd --uid 1000 --gid 1000", self.dockerfile)
+
+    def test_scheduled_runs_are_non_interactive_and_auth_is_not(self):
+        self.assertIn('python "$App" --non-interactive "$@"', self.entrypoint)
+        self.assertIn("EYS_NON_INTERACTIVE=1", self.entrypoint)
+        self.assertIn("EYS_NON_INTERACTIVE=0", self.entrypoint)
+        self.assertIn('job="/app/docker/entrypoint.sh run"', self.entrypoint)
+
+    def test_supercronic_pin_is_documented_and_verified(self):
+        self.assertRegex(self.dockerfile, r"ARG SUPERCRONIC_VERSION=v\d+\.\d+\.\d+\n")
+        self.assertRegex(self.dockerfile, r"ARG SUPERCRONIC_SHA256_AMD64=[0-9a-f]{64}\n")
+        self.assertRegex(self.dockerfile, r"ARG SUPERCRONIC_SHA256_ARM64=[0-9a-f]{64}\n")
+        self.assertIn("sha256sum -c -", self.dockerfile)
+        self.assertIn("`SUPERCRONIC_VERSION`", self.docker)
+
+    def test_schedule_rules_match_the_entrypoint(self):
+        # Review #47 B1: a 6th/7th word became part of the job, so only exactly
+        # 5 fields or a known @macro are accepted, and the README says so.
+        docs = " ".join(self.docker.split())
+        self.assertIn("exactly 5 fields", docs)
+        self.assertIn("supercronic's 6- and 7-field forms aren't accepted", docs)
+        self.assertIn("`* * * * * #daily`", docs)
+        self.assertIn('[ "$field_count" -eq 5 ]', self.entrypoint)
+        for macro in ("@yearly", "@annually", "@monthly", "@weekly", "@daily", "@midnight", "@hourly"):
+            self.assertIn(f"`{macro}`", docs)
+            self.assertIn(macro, self.entrypoint)
+        # @every: supercronic v0.2.51 refuses it, so it is refused up front and documented.
+        self.assertIn("`@every`", docs)
+        self.assertIn("@every is not supported", self.entrypoint)
+        # The smoke test covers the two cases from the review.
+        self.assertIn("'* * * * * #x' '* * * * * echo x'", self.makefile)
+
+    def test_tz_signals_and_relay_notes(self):
+        docs = " ".join(self.docker.split())
+        self.assertIn("refuses a name not in `/usr/share/zoneinfo`", docs)
+        self.assertIn('[ -f "/usr/share/zoneinfo/$TZ" ]', self.entrypoint)
+        self.assertIn("passes SIGTERM (and Ctrl-C) on to the tool", docs)
+        self.assertIn('kill -TERM "$child"', self.entrypoint)
+        self.assertRegex(self.entrypoint, r"(?m)^\s*trap 'stop_child 143' TERM$")
+        self.assertIn("Don't run `auth` with `--network host`", docs)
+        self.assertIn("sign-in relay listens on no address", docs)
+        self.assertIn("sign-in relay listens on no address", self.entrypoint)
+
+    def test_never_firing_schedule_is_refused(self):
+        # Review #48 B2: "0 0 31 2 *" passes `supercronic -test`, then its next
+        # run is 0001-01-01 and supercronic busy-loops and floods the logs.
+        docs = " ".join(self.docker.split())
+        self.assertIn("`0 0 31 2 *`", docs)
+        self.assertIn("a date that never comes", docs)
+        self.assertIn("supercronic -debug", self.entrypoint)
+        self.assertIn("0001-01-01", self.entrypoint)
+        self.assertIn("kill -KILL", self.entrypoint)
+        # The probe is bounded in time and in file size.
+        self.assertIn("ulimit -f", self.entrypoint)
+        self.assertIn("'0 0 31 2 *' '0 0 30 2 *' '0 0 31 4,6,9,11 *'", self.makefile)
+
+    def test_compose_rotates_logs(self):
+        self.assertRegex(self.compose, r"(?m)^    logging:\n      driver: json-file\n      options:\n")
+        self.assertRegex(self.compose, r'(?m)^        max-size: "\d+m"')
+        self.assertRegex(self.compose, r'(?m)^        max-file: "\d+"')
+
+    def test_stop_behaviour_is_documented(self):
+        docs = " ".join(self.docker.split())
+        # Review #48 N8: supercronic waits for a running job on docker stop.
+        self.assertIn("a hung scheduled run delays `docker stop`", docs)
+        # N7: a signal during the EYS_RUN_ON_START run ends the container.
+        self.assertIn("stopped during the start run", self.entrypoint)
+        # N9: a TZ file must be a compiled zone (TZif), not leapseconds etc.
+        self.assertIn("TZif", self.entrypoint)
+
+
 if __name__ == "__main__":
     unittest.main()
