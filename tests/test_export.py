@@ -5,6 +5,7 @@ import io
 import json
 import os
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -3316,6 +3317,479 @@ class Issue23DocsTests(unittest.TestCase):
                 self.assertIn("EYS_CLIENT_SECRETS", text)
                 self.assertIn("*client_secret*.json", text)
                 self.assertIn("several", text)
+
+
+class Issue24NonInteractiveAuthTests(unittest.TestCase):
+    """#24: get_credentials(interactive=False) never starts a sign-in."""
+
+    def setUp(self):
+        self._sandbox = tempfile.TemporaryDirectory()
+        self.addCleanup(self._sandbox.cleanup)
+        self.sandbox = self._sandbox.name
+        self.token = os.path.join(self.sandbox, "config", "token.json")
+        self.secrets_asked = 0
+
+    def secrets(self):
+        # Must never be called: a sign-in is the only thing that needs the file.
+        self.secrets_asked += 1
+        raise AssertionError("client secrets resolved in non-interactive mode")
+
+    def install(self, google):
+        patcher = mock.patch.dict(sys.modules, google.modules())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return google
+
+    def cache_token(self):
+        os.makedirs(os.path.dirname(self.token), exist_ok=True)
+        with open(self.token, "w", encoding="utf-8") as handle:
+            handle.write("{}")
+
+    def credentials(self):
+        with redirect_stderr(io.StringIO()) as err:
+            creds = eys.get_credentials(self.secrets, self.token, interactive=False)
+        return creds, err.getvalue()
+
+    def assert_sign_in_refused(self, google, reason):
+        with redirect_stderr(io.StringIO()) as err:
+            with self.assertRaises(eys.SignInRequiredError) as caught:
+                eys.get_credentials(self.secrets, self.token, interactive=False)
+        self.assertIn(reason, str(caught.exception))
+        self.assertEqual(caught.exception.token_path, self.token)
+        self.assertNotIn("run_local_server", google.names())
+        self.assertNotIn("flow", google.names())
+        self.assertEqual(self.secrets_asked, 0)
+        # The reason goes into main()'s one error line, not a "re-authorising" warning.
+        self.assertEqual(err.getvalue(), "")
+
+    def test_missing_token(self):
+        google = self.install(FakeGoogle())
+        self.assert_sign_in_refused(google, "no cached token")
+        self.assertFalse(os.path.exists(os.path.dirname(self.token)))
+
+    def test_unusable_token(self):
+        self.cache_token()
+        google = self.install(FakeGoogle(cached=ValueError("missing fields refresh_token")))
+        self.assert_sign_in_refused(google, "missing fields refresh_token")
+        self.assertEqual(eys.read_text(self.token), "{}")
+
+    def test_refresh_failure(self):
+        self.cache_token()
+        cached = FakeCreds(valid=False, expired=True, refresh_error=FakeGoogle.RefreshError("invalid_grant"))
+        google = self.install(FakeGoogle(cached=cached))
+        self.assert_sign_in_refused(google, "invalid_grant")
+        self.assertEqual(cached.refreshed, 1)  # the refresh was attempted first
+        self.assertEqual(eys.read_text(self.token), "{}")
+
+    def test_expired_without_refresh_token(self):
+        self.cache_token()
+        google = self.install(FakeGoogle(cached=FakeCreds(valid=False, expired=True, refresh_token=None)))
+        self.assert_sign_in_refused(google, "no refresh token")
+
+    def test_invalid_but_not_expired_token(self):
+        self.cache_token()
+        google = self.install(FakeGoogle(cached=FakeCreds(valid=False, expired=False)))
+        self.assert_sign_in_refused(google, "not valid")
+
+    def test_valid_token_works_unchanged(self):
+        self.cache_token()
+        cached = FakeCreds(valid=True)
+        google = self.install(FakeGoogle(cached=cached))
+        creds, err = self.credentials()
+        self.assertIs(creds, cached)
+        self.assertEqual((google.names(), err), (["load_token"], ""))
+
+    def test_refreshable_token_works_unchanged(self):
+        self.cache_token()
+        cached = FakeCreds(valid=False, expired=True)
+        google = self.install(FakeGoogle(cached=cached))
+        creds, _ = self.credentials()
+        self.assertIs(creds, cached)
+        self.assertEqual((cached.refreshed, google.names()), (1, ["load_token"]))
+        self.assertIn("refresh-token", eys.read_text(self.token))
+
+    def test_network_error_while_refreshing_still_propagates(self):
+        # Exit 1 (retry next run), not 3: the token may be fine.
+        self.cache_token()
+        cached = FakeCreds(valid=False, expired=True, refresh_error=OSError("no route to host"))
+        google = self.install(FakeGoogle(cached=cached))
+        with self.assertRaisesRegex(OSError, "no route"):
+            self.credentials()
+        self.assertNotIn("run_local_server", google.names())
+
+    def test_interactive_default_still_signs_in(self):
+        google = self.install(FakeGoogle())
+        secrets = os.path.join(self.sandbox, "client_secret.json")
+        with open(secrets, "w", encoding="utf-8") as handle:
+            json.dump({"installed": {"client_id": "fake"}}, handle)
+        with redirect_stderr(io.StringIO()):
+            creds = eys.get_credentials(secrets, self.token)
+        self.assertIs(creds, google.fresh)
+        self.assertEqual(google.names(), ["flow", "run_local_server"])
+
+
+class Issue24NonInteractiveCliTests(unittest.TestCase):
+    """#24 through main(): exit 3, one error line, the command to run, no files."""
+
+    def setUp(self):
+        self._sandbox = tempfile.TemporaryDirectory()
+        self.addCleanup(self._sandbox.cleanup)
+        self.sandbox = os.path.realpath(self._sandbox.name)
+        self.cwd = os.path.join(self.sandbox, "cwd")
+        self.bin = os.path.join(self.sandbox, "bin")
+        self.out_dir = os.path.join(self.sandbox, "out")
+        os.makedirs(self.cwd)
+        os.makedirs(self.bin)
+        old_cwd = os.getcwd()
+        os.chdir(self.cwd)
+        self.addCleanup(os.chdir, old_cwd)
+        self.token = os.path.join(self.sandbox, "config dir", "token.json")  # a space: quoting
+        self.home = os.path.join(self.sandbox, "home")
+
+    def secrets(self, directory, name=GOOGLE_NAME):
+        path = os.path.join(directory, name)
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump({"installed": {"client_id": "fake"}}, handle)
+        return path
+
+    def install(self, google):
+        patcher = mock.patch.dict(sys.modules, google.modules())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return google
+
+    def cache_token(self):
+        os.makedirs(os.path.dirname(self.token), exist_ok=True)
+        with open(self.token, "w", encoding="utf-8") as handle:
+            handle.write("{}")
+
+    def run_cli(self, *argv, environ=None):
+        environ = environ if environ is not None else {"HOME": self.home}
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = eys.main(
+                ["--output-dir", self.out_dir, "--date", TODAY, "--token", self.token, *argv],
+                environ=environ,
+                script_dir=self.bin,
+            )
+        return code, out.getvalue(), err.getvalue()
+
+    def assert_refused(self, google, code, out, err):
+        self.assertEqual((code, out), (eys.EXIT_SIGN_IN_REQUIRED, ""))
+        lines = err.splitlines()
+        self.assertEqual(len(lines), 1, err)
+        self.assertTrue(lines[0].startswith("error: "), err)
+        self.assertIn("needs a fresh interactive sign-in", lines[0])
+        self.assertNotIn("run_local_server", google.names())
+        self.assertNotIn("flow", google.names())
+        self.assertFalse(os.path.exists(self.out_dir))
+        return lines[0]
+
+    def command_in(self, line):
+        """The command the error line tells you to run, as argv."""
+        marker = "run once by hand: "
+        self.assertIn(marker, line)
+        return shlex.split(line.split(marker, 1)[1])
+
+    def flags_in(self, line):
+        """The command's arguments after the entry point (whatever launches it)."""
+        argv = self.command_in(line)
+        entry_point = os.path.join(self.bin, "export-youtube-subscriptions")
+        self.assertIn(entry_point, argv)
+        return argv[argv.index(entry_point) + 1:]
+
+    def test_exit_code_is_3_and_not_otherwise_used(self):
+        self.assertEqual(eys.EXIT_SIGN_IN_REQUIRED, 3)
+        with open(eys.__file__, encoding="utf-8") as handle:
+            returns = re.findall(r"\breturn ([0-9]+)\b", handle.read())
+        self.assertEqual(sorted(set(returns)), ["0", "1", "2"])
+
+    def test_missing_token_fails_fast_with_the_command(self):
+        self.secrets(self.cwd)
+        google = self.install(FakeGoogle(resource=FakeYouTube(1)))
+        code, out, err = self.run_cli("--non-interactive")
+        line = self.assert_refused(google, code, out, err)
+        self.assertIn("no cached token", line)
+        self.assertFalse(os.path.exists(os.path.dirname(self.token)))
+        argv = self.command_in(line)
+        self.assertEqual(argv[0], "EYS_NON_INTERACTIVE=0")  # beats an env-file EYS_NON_INTERACTIVE=1
+        # Not started by uv ($UV unset): the interpreter in use runs the entry point.
+        self.assertEqual(argv[1:3], [sys.executable, os.path.join(self.bin, "export-youtube-subscriptions")])
+        self.assertNotIn("--non-interactive", argv)
+        args = eys.build_parser().parse_args(argv[3:])
+        self.assertEqual(args.token, self.token)
+
+    def test_unusable_token_and_refresh_failure(self):
+        self.cache_token()
+        cases = (
+            (ValueError("missing fields refresh_token"), "missing fields refresh_token"),
+            (FakeCreds(valid=False, expired=True, refresh_error=FakeGoogle.RefreshError("invalid_grant")),
+             "invalid_grant"),
+        )
+        for cached, reason in cases:
+            with self.subTest(reason=reason):
+                google = self.install(FakeGoogle(cached=cached, resource=FakeYouTube(1)))
+                code, out, err = self.run_cli("--non-interactive")
+                self.assertIn(reason, self.assert_refused(google, code, out, err))
+                self.assertEqual(eys.read_text(self.token), "{}")
+
+    def test_any_client_file_state_still_exits_3(self):
+        # #23: a missing or ambiguous client file must not turn into exit 2 (or a sign-in).
+        explicit = os.path.join(self.sandbox, "nope.json")
+        for label, argv, setup in (
+            ("none found", (), lambda: None),
+            ("several found", (), lambda: (self.secrets(self.cwd), self.secrets(self.cwd, "client_secret.json"))),
+            ("explicit missing", ("--client-secrets", explicit), lambda: None),
+        ):
+            with self.subTest(label):
+                for name in os.listdir(self.cwd):
+                    os.unlink(os.path.join(self.cwd, name))
+                setup()
+                google = self.install(FakeGoogle(resource=FakeYouTube(1)))
+                code, out, err = self.run_cli("--non-interactive", *argv)
+                line = self.assert_refused(google, code, out, err)
+                if argv:  # an explicit client file is carried into the command
+                    self.assertEqual(eys.build_parser().parse_args(self.flags_in(line)).client_secrets,
+                                     explicit)
+                else:  # none or several found: no file to pin, the rerun reports it
+                    self.assertNotIn("--client-secrets", self.flags_in(line))
+
+    def test_valid_and_refreshable_tokens_work(self):
+        self.cache_token()
+        for cached in (FakeCreds(valid=True), FakeCreds(valid=False, expired=True)):
+            with self.subTest(valid=cached.valid):
+                google = self.install(FakeGoogle(cached=cached, resource=FakeYouTube(2)))
+                code, out, err = self.run_cli("--non-interactive")
+                self.assertEqual((code, err), (0, ""))
+                self.assertIn("fetched 2 subscriptions", out)
+                self.assertNotIn("run_local_server", google.names())
+                self.assertTrue(os.path.isfile(os.path.join(self.out_dir, "youtubers.md")))
+
+    def test_without_the_flag_a_missing_token_still_signs_in(self):
+        self.secrets(self.cwd)
+        google = self.install(FakeGoogle(resource=FakeYouTube(1)))
+        code, _, err = self.run_cli()
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("run_local_server", google.names())
+
+    def test_env_var_truthy_values(self):
+        for value in ("1", "true", "TRUE", "yes", "on", " On "):
+            with self.subTest(value=value):
+                google = self.install(FakeGoogle(resource=FakeYouTube(1)))
+                code, out, err = self.run_cli(environ={"HOME": self.home, "EYS_NON_INTERACTIVE": value})
+                self.assert_refused(google, code, out, err)
+
+    def test_env_var_falsy_and_empty_values_keep_the_sign_in(self):
+        self.secrets(self.cwd)
+        for value in ("0", "false", "no", "off", ""):
+            with self.subTest(value=value):
+                if os.path.exists(self.token):
+                    os.unlink(self.token)
+                google = self.install(FakeGoogle(resource=FakeYouTube(1)))
+                code, _, _ = self.run_cli(environ={"HOME": self.home, "EYS_NON_INTERACTIVE": value})
+                self.assertEqual(code, 0)
+                self.assertIn("run_local_server", google.names())
+
+    def test_bad_value_is_exit_2(self):
+        google = self.install(FakeGoogle(resource=FakeYouTube(1)))
+        code, _, err = self.run_cli(environ={"HOME": self.home, "EYS_NON_INTERACTIVE": "maybe"})
+        self.assertEqual(code, 2)
+        self.assertIn("EYS_NON_INTERACTIVE", err)
+        self.assertIn("'maybe'", err)
+        self.assertEqual(google.names(), [])
+
+    def write_env_file(self, text):
+        path = os.path.join(self.bin, eys.ENV_FILENAME)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        return path
+
+    def test_env_file_key_and_precedence(self):
+        env_file = self.write_env_file("EYS_NON_INTERACTIVE=yes\n")
+        google = self.install(FakeGoogle(resource=FakeYouTube(1)))
+        code, out, err = self.run_cli()
+        line = self.assert_refused(google, code, out, err)
+        flags = self.flags_in(line)
+        # The env file is carried over, and EYS_NON_INTERACTIVE=0 in the environment beats it.
+        self.assertEqual(eys.build_parser().parse_args(flags).env_file, env_file)
+        args = eys.build_parser().parse_args(flags)
+        settings = eys.resolve_settings(args, {"HOME": self.home, "EYS_NON_INTERACTIVE": "0"}, self.bin)
+        self.assertFalse(settings.non_interactive)
+        self.assertEqual(settings.sources["non-interactive"], "$EYS_NON_INTERACTIVE")
+        # ... and so the real environment beats the file in a run, too.
+        self.secrets(self.cwd)
+        google = self.install(FakeGoogle(resource=FakeYouTube(1)))
+        code, _, _ = self.run_cli(environ={"HOME": self.home, "EYS_NON_INTERACTIVE": "0"})
+        self.assertEqual(code, 0)
+        self.assertIn("run_local_server", google.names())
+
+    def test_flag_beats_falsy_env(self):
+        google = self.install(FakeGoogle(resource=FakeYouTube(1)))
+        code, out, err = self.run_cli("--non-interactive", environ={"HOME": self.home, "EYS_NON_INTERACTIVE": "0"})
+        self.assert_refused(google, code, out, err)
+
+    def test_env_file_value_is_not_treated_as_a_path(self):
+        self.write_env_file("EYS_NON_INTERACTIVE=1\n")
+        args = eys.build_parser().parse_args([])
+        settings = eys.resolve_settings(args, {"HOME": self.home}, self.bin)
+        self.assertTrue(settings.non_interactive)
+        self.assertEqual(settings.unknown_keys, [])
+
+    def rerun_settings(self, line, cwd):
+        """Resolve the printed command the way a shell in ``cwd`` would run it:
+        its VAR=value prefix becomes the environment, nothing else is set."""
+        argv = self.command_in(line)
+        prefix = dict(word.split("=", 1) for word in argv[:1])
+        self.assertEqual(prefix, {"EYS_NON_INTERACTIVE": "0"})
+        args = eys.build_parser().parse_args(self.flags_in(line))
+        old_cwd = os.getcwd()
+        os.chdir(cwd)
+        try:
+            settings = eys.resolve_settings(args, {"HOME": self.home, **prefix}, self.bin)
+            locator = eys.ClientSecretsLocator(
+                settings.client_secrets, settings.sources["client-secrets"], settings.client_secrets_search
+            )
+            client_file = locator()
+        finally:
+            os.chdir(old_cwd)
+        return settings, client_file
+
+    def test_printed_command_repeats_the_refused_run_from_another_cwd(self):
+        # B1 (PR #28 review): the cron run takes its output dir (relative) from
+        # $EYS_OUTPUT_DIR, its token from the env file, and finds the client
+        # file by searching its cwd. None of that is there in a terminal shell
+        # somewhere else, so the command must pin all of it.
+        client_file = self.secrets(self.cwd)
+        env_file = self.write_env_file(f"EYS_NON_INTERACTIVE=1\nEYS_TOKEN_PATH={self.token}\n")
+        environ = {"HOME": self.home, "EYS_OUTPUT_DIR": "rel out"}
+        google = self.install(FakeGoogle(resource=FakeYouTube(1)))
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(err):
+            code = eys.main(["--date", TODAY], environ=environ, script_dir=self.bin)
+        self.assertEqual(code, eys.EXIT_SIGN_IN_REQUIRED)
+        self.assertNotIn("run_local_server", google.names())
+        line = err.getvalue().strip()
+        self.assertFalse(os.path.exists(os.path.join(self.cwd, "rel out")))
+
+        elsewhere = os.path.join(self.sandbox, "elsewhere")
+        os.makedirs(elsewhere)
+        settings, rerun_client = self.rerun_settings(line, elsewhere)
+        self.assertFalse(settings.non_interactive)
+        self.assertEqual(settings.output_dir, os.path.join(self.cwd, "rel out"))
+        self.assertEqual(settings.env_file, env_file)
+        self.assertEqual(settings.token_path, self.token)
+        self.assertEqual(rerun_client, client_file)
+        for flag in ("--output-dir", "--client-secrets", "--token", "--env-file"):
+            value = self.flags_in(line)[self.flags_in(line).index(flag) + 1]
+            self.assertTrue(os.path.isabs(value), (flag, value))
+
+    def test_explicit_relative_paths_are_made_absolute(self):
+        os.makedirs(os.path.join(self.cwd, "keys"))
+        client_file = self.secrets(os.path.join(self.cwd, "keys"), "mine.json")
+        google = self.install(FakeGoogle(resource=FakeYouTube(1)))
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(err):
+            code = eys.main(
+                ["--non-interactive", "--output-dir", "o", "--client-secrets", "keys/mine.json",
+                 "--token", "t.json", "--date", TODAY],
+                environ={"HOME": self.home},
+                script_dir=self.bin,
+            )
+        self.assertEqual(code, eys.EXIT_SIGN_IN_REQUIRED)
+        self.assertNotIn("run_local_server", google.names())
+        settings, rerun_client = self.rerun_settings(err.getvalue().strip(), self.sandbox)
+        self.assertEqual(settings.output_dir, os.path.join(self.cwd, "o"))
+        self.assertEqual(settings.token_path, os.path.join(self.cwd, "t.json"))
+        self.assertEqual(rerun_client, client_file)
+
+    def test_command_uses_uv_entry_point_only_under_uv(self):
+        # N1 (PR #28 review): without uv the shebang fails, so name the interpreter.
+        entry_point = os.path.join(self.bin, "export-youtube-subscriptions")
+        self.assertEqual(eys.launcher(self.bin, {"UV": "/opt/homebrew/bin/uv"}), [entry_point])
+        self.assertEqual(eys.launcher(self.bin, {}, "/v/bin/python"), ["/v/bin/python", entry_point])
+        self.assertEqual(eys.launcher(self.bin, {"UV": ""}, "/v/bin/python"), ["/v/bin/python", entry_point])
+        for environ, expected in (
+            ({"HOME": self.home, "UV": "/opt/homebrew/bin/uv"}, [entry_point]),
+            ({"HOME": self.home}, [sys.executable, entry_point]),
+        ):
+            with self.subTest(uv="UV" in environ):
+                google = self.install(FakeGoogle(resource=FakeYouTube(1)))
+                code, out, err = self.run_cli("--non-interactive", environ=environ)
+                argv = self.command_in(self.assert_refused(google, code, out, err))
+                self.assertEqual(argv[1:1 + len(expected)], expected)
+                self.assertEqual(argv[1 + len(expected)], "--output-dir")
+
+    def test_printed_python_command_runs_in_a_shell(self):
+        # The interpreter form, end to end: the real entry point with --help
+        # (offline, needs no Google libraries), from a path with a space and a quote.
+        settings = eys.Settings(
+            output_dir=os.path.join(self.sandbox, "it's out"), client_secrets=None,
+            token_path=self.token, env_file=None, sources={},
+        )
+        command = eys.sign_in_command(settings, REPO_DIR, environ={})
+        self.assertNotIn("--client-secrets", command)
+        done = subprocess.run(
+            ["/bin/sh", "-c", command + " --help"], cwd=self.sandbox, capture_output=True, text=True,
+            env={k: v for k, v in os.environ.items() if k != "UV"}, timeout=60,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("--non-interactive", done.stdout)
+
+    def test_dry_run_is_also_refused(self):
+        google = self.install(FakeGoogle(resource=FakeYouTube(1)))
+        code, out, err = self.run_cli("--non-interactive", "--dry-run")
+        self.assert_refused(google, code, out, err)
+
+    def test_help_mentions_flag_and_env_key(self):
+        out = io.StringIO()
+        with redirect_stdout(out), self.assertRaises(SystemExit):
+            eys.build_parser().parse_args(["--help"])
+        text = out.getvalue()
+        self.assertIn("--non-interactive", text)
+        self.assertIn("EYS_NON_INTERACTIVE", text)
+
+
+class Issue24DocsTests(unittest.TestCase):
+    def read(self, name):
+        with open(os.path.join(REPO_DIR, name), encoding="utf-8") as handle:
+            return " ".join(handle.read().split())
+
+    def test_readme_documents_flag_env_key_and_exit_code(self):
+        text = self.read("README.md")
+        for expected in (
+            "| `--non-interactive` |",
+            "| `EYS_NON_INTERACTIVE` |",
+            "- `3`:",
+            "cron",
+            "container",
+            "7 days",
+            "Publish",
+            "needs a fresh interactive sign-in",
+            "--output-dir",
+            "without uv",
+        ):
+            self.assertIn(expected, text)
+
+    def test_readme_exit_codes_in_order(self):
+        text = self.read("README.md")
+        positions = [text.index(f"- `{code}`:") for code in range(4)]
+        self.assertEqual(positions, sorted(positions))
+
+    def test_env_example_says_the_client_search_is_previewed(self):
+        text = self.read("export-youtube-subscriptions.env.example")
+        self.assertNotIn("Only looked up when a sign-in needs it", text)
+        self.assertIn("previewed on every run", text)
+
+    def test_env_example_documents_the_key(self):
+        text = self.read("export-youtube-subscriptions.env.example")
+        self.assertIn("EYS_NON_INTERACTIVE", text)
+        self.assertIn("exit 3", text)
+
+    def test_readme_says_the_client_search_is_previewed_every_run(self):
+        # Carried over from the PR #27 review.
+        text = self.read("README.md")
+        self.assertNotIn("The search runs only when a sign-in needs the file", text)
+        self.assertIn("previewed on every run", text)
 
 
 if __name__ == "__main__":

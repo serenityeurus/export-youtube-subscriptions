@@ -16,6 +16,7 @@ import datetime as _dt
 import json
 import os
 import re
+import shlex
 import sys
 import tempfile
 from dataclasses import dataclass, field
@@ -155,6 +156,20 @@ class UsageError(Exception):
     not installed, a bad ``--from-json`` fixture) from API/auth/network
     failures, which exit 1.
     """
+
+
+EXIT_SIGN_IN_REQUIRED = 3  # --non-interactive and the token needs a fresh sign-in
+
+
+class SignInRequiredError(Exception):
+    """--non-interactive: no usable token after any refresh, and a sign-in is
+    not allowed (exit EXIT_SIGN_IN_REQUIRED). ``reason`` says why the token
+    can't be used; main() adds the command that fixes it."""
+
+    def __init__(self, token_path: str, reason: str):
+        super().__init__(reason)
+        self.token_path = token_path
+        self.reason = reason
 
 
 # --------------------------------------------------------------------------
@@ -957,22 +972,47 @@ class ClientSecretsLocator:
         return f"not needed this run; would use {path} (found in {directory})"
 
 
+def _one_line(value: object) -> str:
+    return _WS_RE.sub(" ", str(value)).strip()
+
+
 def get_credentials(
-    client_secrets: Union[str, Callable[[], str]], token_path: str, open_browser: bool = True, auth_port: int = 0
+    client_secrets: Union[str, Callable[[], str]],
+    token_path: str,
+    open_browser: bool = True,
+    auth_port: int = 0,
+    interactive: bool = True,
 ):
     """``client_secrets`` is a path, or a callable returning one (a
-    ClientSecretsLocator) that is only called if the OAuth flow must run."""
+    ClientSecretsLocator) that is only called if the OAuth flow must run.
+
+    ``interactive=False`` (--non-interactive): a valid or refreshable token
+    works as usual, but where the flow would run, SignInRequiredError is
+    raised instead. That happens before the client secrets are resolved, so a
+    missing or ambiguous client file can't turn into exit 2 or a sign-in.
+    A network error while refreshing still propagates (exit 1).
+    """
     from google.auth.exceptions import RefreshError
     from google.auth.transport.requests import Request
     from google.oauth2.credentials import Credentials
     from google_auth_oauthlib.flow import InstalledAppFlow
+
+    def unusable(reason: str) -> None:
+        # Interactive: warn and fall through to the flow. Non-interactive: the
+        # reason goes into main()'s single error line instead of a warning.
+        if interactive:
+            print(f"{reason}; re-authorising", file=sys.stderr)
+        else:
+            raise SignInRequiredError(token_path, _one_line(reason))
 
     creds = None
     if os.path.exists(token_path):
         try:
             creds = Credentials.from_authorized_user_file(token_path, SCOPES)
         except ValueError as e:  # truncated/hand-edited token: same recovery as a dead one
-            print(f"ignoring unusable token {token_path!r} ({e}); re-authorising", file=sys.stderr)
+            unusable(f"ignoring unusable token {token_path!r} ({e})")
+    elif not interactive:
+        unusable(f"no cached token at {token_path!r}")
     if creds and creds.valid:
         return creds
     if creds and creds.expired and creds.refresh_token:
@@ -981,7 +1021,12 @@ def get_credentials(
             _save_token(token_path, creds)
             return creds
         except RefreshError as e:
-            print(f"token refresh failed ({e}); re-authorising", file=sys.stderr)
+            unusable(f"token refresh failed ({e})")
+    elif creds and not interactive:
+        unusable("the cached token has expired and has no refresh token" if creds.expired
+                 else "the cached token is not valid")
+    if not interactive:  # backstop: nothing below may run without a person present
+        unusable(f"no usable cached token at {token_path!r}")
     if callable(client_secrets):
         client_secrets = client_secrets()
     if not os.path.exists(client_secrets):
@@ -1003,7 +1048,11 @@ def get_credentials(
 
 
 def build_youtube(
-    client_secrets: Union[str, Callable[[], str]], token_path: str, open_browser: bool = True, auth_port: int = 0
+    client_secrets: Union[str, Callable[[], str]],
+    token_path: str,
+    open_browser: bool = True,
+    auth_port: int = 0,
+    interactive: bool = True,
 ):
     """Authenticate and build the real ``youtube`` v3 resource.
 
@@ -1013,7 +1062,7 @@ def build_youtube(
     try:
         from googleapiclient.discovery import build
 
-        creds = get_credentials(client_secrets, token_path, open_browser, auth_port)
+        creds = get_credentials(client_secrets, token_path, open_browser, auth_port, interactive)
     except ImportError as e:
         raise UsageError(
             f"Google client libraries are not installed ({e}); run ./export-youtube-subscriptions "
@@ -1028,11 +1077,12 @@ def fetch_from_api(
     open_browser: bool = True,
     youtube=None,
     auth_port: int = 0,
+    interactive: bool = True,
 ) -> List[Channel]:
     """Fetch via the API. ``youtube`` injects a ready resource (tests use a
     fake); without it the real one is built, which authenticates first."""
     if youtube is None:
-        youtube = build_youtube(client_secrets, token_path, open_browser, auth_port)
+        youtube = build_youtube(client_secrets, token_path, open_browser, auth_port, interactive)
     return fetch_channels(youtube)
 
 
@@ -1045,11 +1095,15 @@ ENV_FILE_VAR = "EYS_ENV_FILE"
 ENV_OUTPUT_DIR = "EYS_OUTPUT_DIR"
 ENV_CLIENT_SECRETS = "EYS_CLIENT_SECRETS"
 ENV_TOKEN_PATH = "EYS_TOKEN_PATH"
-ENV_KEYS = (ENV_OUTPUT_DIR, ENV_CLIENT_SECRETS, ENV_TOKEN_PATH)
+ENV_NON_INTERACTIVE = "EYS_NON_INTERACTIVE"
+ENV_KEYS = (ENV_OUTPUT_DIR, ENV_CLIENT_SECRETS, ENV_TOKEN_PATH, ENV_NON_INTERACTIVE)
 # Keys whose values are paths: relative values in an env file are resolved
 # against the env file's own directory (not the cwd), so the file behaves the
 # same from cron, launchd or an interactive shell.
-ENV_PATH_KEYS = frozenset(ENV_KEYS)
+ENV_PATH_KEYS = frozenset((ENV_OUTPUT_DIR, ENV_CLIENT_SECRETS, ENV_TOKEN_PATH))
+# Boolean settings (case-insensitive, surrounding whitespace ignored; empty = unset).
+TRUE_WORDS = ("1", "true", "yes", "on")
+FALSE_WORDS = ("0", "false", "no", "off")
 
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _HOME_VAR_RE = re.compile(r"\$(?:HOME\b|\{HOME\})")
@@ -1190,6 +1244,7 @@ class Settings:
     sources: Dict[str, str]  # setting name -> where its value came from
     unknown_keys: List[str] = field(default_factory=list)  # env-file keys we don't read
     client_secrets_search: Tuple[str, ...] = ()  # cwd, then the executable's dir (deduplicated)
+    non_interactive: bool = False  # never start a sign-in; exit EXIT_SIGN_IN_REQUIRED instead
 
 
 def client_secrets_search_dirs(script_dir: str, cwd: Optional[str] = None) -> Tuple[str, ...]:
@@ -1232,6 +1287,26 @@ def resolve_settings(args, environ=None, script_dir: Optional[str] = None) -> Se
         sources[name] = "default"
         return default
 
+    def pick_bool(name: str, flag_value: bool, key: str) -> bool:
+        # The flag can only turn the setting on; EYS_NON_INTERACTIVE=0 in the
+        # real environment turns off a 1 in the env file.
+        if flag_value:
+            sources[name] = f"--{name}"
+            return True
+        for value, src in ((environ.get(key), f"${key}"), (file_values.get(key), f"{key} in {env_file}")):
+            word = (value or "").strip().lower()
+            if not word:
+                continue
+            if word not in TRUE_WORDS + FALSE_WORDS:
+                raise UsageError(
+                    f"{key} must be one of {', '.join(TRUE_WORDS)} (on) or {', '.join(FALSE_WORDS)} (off), "
+                    f"got {value!r} (from {src})"
+                )
+            sources[name] = src
+            return word in TRUE_WORDS
+        sources[name] = "default"
+        return False
+
     return Settings(
         output_dir=pick("output-dir", args.output_dir, ENV_OUTPUT_DIR, "."),
         client_secrets=pick("client-secrets", args.client_secrets, ENV_CLIENT_SECRETS, None),
@@ -1240,7 +1315,59 @@ def resolve_settings(args, environ=None, script_dir: Optional[str] = None) -> Se
         sources=sources,
         unknown_keys=unknown_env_keys(file_values),
         client_secrets_search=client_secrets_search_dirs(script_dir),
+        non_interactive=pick_bool("non-interactive", getattr(args, "non_interactive", False), ENV_NON_INTERACTIVE),
     )
+
+
+def launcher(script_dir: str, environ=None, executable: Optional[str] = None) -> List[str]:
+    """How to start this tool again the way the current run was started.
+
+    ``uv run`` sets ``$UV`` for the process it starts, so with it set the
+    uv-shebang entry point works and is printed as is. Without it the tool was
+    started by some other Python (``python3 export-youtube-subscriptions``, a
+    venv): that interpreter is printed in front of the entry point, because the
+    shebang alone fails with ``env: uv: No such file or directory`` when uv is
+    not installed. The interpreter under uv is not used: it lives in uv's cache
+    and can be removed by ``uv cache clean``.
+    """
+    environ = environ if environ is not None else os.environ
+    entry_point = os.path.join(os.path.abspath(script_dir), "export-youtube-subscriptions")
+    if environ.get("UV"):
+        return [entry_point]
+    return [executable or sys.executable or "python3", entry_point]
+
+
+def sign_in_command(
+    settings: Settings,
+    script_dir: str,
+    environ=None,
+    executable: Optional[str] = None,
+) -> str:
+    """The shell command that repeats a refused run interactively, so it signs
+    in, caches the token where the scheduled run looks for it, and writes the
+    same files.
+
+    ``EYS_NON_INTERACTIVE=0`` beats a ``1`` in the env file. Everything that
+    can depend on the cron environment or its cwd is pinned as an absolute
+    flag, so the command does the same run from any shell and any directory:
+    the env file that was read, the output dir, the token, and the client file
+    (explicit, or the one the search finds now; with none or several found the
+    flag is left out and the rerun reports it).
+    """
+    parts = [f"{ENV_NON_INTERACTIVE}=0", *launcher(script_dir, environ, executable)]
+    if settings.env_file:
+        parts += ["--env-file", os.path.abspath(settings.env_file)]
+    parts += ["--output-dir", os.path.abspath(settings.output_dir)]
+    client_secrets = settings.client_secrets
+    if not client_secrets:
+        try:
+            client_secrets, _ = find_client_secrets(settings.client_secrets_search)
+        except UsageError:
+            client_secrets = None
+    if client_secrets:
+        parts += ["--client-secrets", os.path.abspath(client_secrets)]
+    parts += ["--token", os.path.abspath(settings.token_path)]
+    return " ".join(shlex.quote(part) for part in parts)
 
 
 
@@ -1288,6 +1415,9 @@ examples:
   # headless host: on your laptop run `ssh -L 8765:localhost:8765 <host>`,
   # then in that session run the line below and open the printed URL locally
   export-youtube-subscriptions --no-browser --auth-port 8765
+
+  # cron or a container: never wait for a sign-in; exit 3 if one is needed
+  export-youtube-subscriptions --non-interactive
 """
 
 
@@ -1331,6 +1461,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=0,
         help="local port that receives Google's sign-in redirect (default: 0, a random free port); "
         "set it on a headless host so it can be forwarded with ssh -L",
+    )
+    p.add_argument(
+        "--non-interactive",
+        action="store_true",
+        help=f"never start a browser sign-in (cron, containers): if the cached token is missing or can't be "
+        f"refreshed, exit {EXIT_SIGN_IN_REQUIRED} with the command to run by hand "
+        f"(default: ${ENV_NON_INTERACTIVE}: {'/'.join(TRUE_WORDS)} turns it on)",
     )
     p.add_argument("--dry-run", action="store_true", help="print the summary without writing files")
     p.add_argument(
@@ -1382,9 +1519,10 @@ def main(
     except ValueError:
         print(f"error: --date must be a real date as YYYY-MM-DD, got {today!r}", file=sys.stderr)
         return 2
+    script_dir = script_dir if script_dir is not None else default_script_dir()
     try:
         settings = resolve_settings(args, environ, script_dir)
-    except EnvFileError as e:
+    except (EnvFileError, UsageError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
     if settings.unknown_keys:
@@ -1425,7 +1563,16 @@ def main(
                 not args.no_browser,
                 youtube=youtube,
                 auth_port=args.auth_port,
+                interactive=not settings.non_interactive,
             )
+    except SignInRequiredError as e:  # before the fetch and any write: nothing touched
+        print(
+            f"error: {e.reason}; the token needs a fresh interactive sign-in and --non-interactive is set "
+            f"(from {settings.sources['non-interactive']}); run once by hand: "
+            f"{sign_in_command(settings, script_dir, environ)}",
+            file=sys.stderr,
+        )
+        return EXIT_SIGN_IN_REQUIRED
     except UsageError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
@@ -1505,6 +1652,8 @@ def main(
     print(format_summary(result, args.dry_run, show_moved=args.apply_overrides))
     if args.verbose:
         print(f"  token: {settings.token_path} (from {settings.sources['token']})")
+        non_interactive = "on" if settings.non_interactive else "off"
+        print(f"  non-interactive: {non_interactive} (from {settings.sources['non-interactive']})")
         for cat in CATEGORIES:
             s = result.summary[cat]
             for label, ids in (

@@ -21,12 +21,12 @@ You can run it again at any time. New subscriptions are added to the end of the 
    - User type: **External**. Fill in the app name and your email.
    - Scope: `https://www.googleapis.com/auth/youtube.readonly`.
    - While the app is in **Testing**, add your own Google account under **Test users**.
-     Testing-mode refresh tokens expire after about 7 days. When that happens the tool runs the browser sign-in again. Publish the app to stop this.
+     Testing-mode refresh tokens expire after about 7 days. When that happens the tool runs the browser sign-in again, or, with `--non-interactive`, exits 3 (see [Scheduled runs](#scheduled-runs---non-interactive)). Publish the app to stop this.
 4. Go to **APIs & Services → Credentials → Create credentials → OAuth client ID**:
    - Application type: **Desktop app**.
    - Download the JSON. Leave it in the directory you run the tool from, or next to the executable (the repo checkout); the name Google gives it (`client_secret_<id>.apps.googleusercontent.com.json`) is fine. Or set `EYS_CLIENT_SECRETS` / pass `--client-secrets PATH`.
 
-**How the client file is found.** An explicit path wins: `--client-secrets`, then `$EYS_CLIENT_SECRETS`, then `EYS_CLIENT_SECRETS` in the env file. An explicit path that does not exist is an error (exit 2); the tool never falls back to searching. Without one, the tool looks for a file whose name matches `*client_secret*.json`, first in the current directory, then in the directory of the executable (symlinks resolved). The first directory with a match wins. If that directory holds several matches, the run exits 2 and lists them; set `EYS_CLIENT_SECRETS` or pass `--client-secrets` to choose one. The tool never guesses. With no match in either directory, the error names both. The search runs only when a sign-in needs the file, so a run with a valid cached token works without it. Every run prints which file it used and where it came from (`found in <dir>`), or the file a sign-in would use.
+**How the client file is found.** An explicit path wins: `--client-secrets`, then `$EYS_CLIENT_SECRETS`, then `EYS_CLIENT_SECRETS` in the env file. An explicit path that does not exist is an error (exit 2); the tool never falls back to searching. Without one, the tool looks for a file whose name matches `*client_secret*.json`, first in the current directory, then in the directory of the executable (symlinks resolved). The first directory with a match wins. If that directory holds several matches, the run exits 2 and lists them; set `EYS_CLIENT_SECRETS` or pass `--client-secrets` to choose one. The tool never guesses. With no match in either directory, the error names both. The search is previewed on every run for the summary line, but a missing or ambiguous client file only causes an error when a sign-in actually needs it, so a run with a valid cached token works without it. Every run prints which file it used and where it came from (`found in <dir>`), or the file a sign-in would use.
 
 Keep the client file and the token private. `.gitignore` already excludes `*client_secret*.json` and `token.json`.
 
@@ -55,6 +55,7 @@ On the first run, a browser opens for Google sign-in. The token is cached at `~/
 | `--env-file PATH` | see [Env file](#env-file) | Settings file to read |
 | `--no-browser` | off | Print the auth URL instead of opening a browser |
 | `--auth-port PORT` | `0` | Local port that receives Google's sign-in redirect. `0` picks a random free port. Set it on a headless host (see [Headless sign-in](#headless-sign-in)) |
+| `--non-interactive` | `$EYS_NON_INTERACTIVE`, else off | Never start a browser sign-in. If the cached token is missing or can't be refreshed, exit 3 with the command to run by hand (see [Scheduled runs](#scheduled-runs---non-interactive)) |
 | `--dry-run` | off | Compute and print the summary without writing anything |
 | `--allow-empty` | off | Accept an empty subscription list (see Safety). Implies `--allow-drop` |
 | `--allow-drop` | off | Let one run newly mark more than max(5, 20%) of the listed channels missing (see the drop guard under Exit codes) |
@@ -75,9 +76,23 @@ ssh -L 8765:localhost:8765 <host>
 ./export-youtube-subscriptions --no-browser --auth-port 8765
 ```
 
-Open the printed URL in the laptop's browser and sign in. The redirect to `localhost:8765` goes through the tunnel to the tool. Keep the SSH session open until the run prints its summary. This is needed only when there is no usable cached token. Later runs (including from cron) refresh the token without a browser.
+Open the printed URL in the laptop's browser and sign in. The redirect to `localhost:8765` goes through the tunnel to the tool. Keep the SSH session open until the run prints its summary. This is needed only when there is no usable cached token. Later runs (including from cron) refresh the token without a browser; give those runs `--non-interactive` so they never wait for one (next section).
 
 If the port is already in use on the host, the run exits with code 1 and an error ending in `Address already in use`. Pick another port and use it on both sides of the tunnel: in `ssh -L` and in `--auth-port`.
+
+### Scheduled runs: `--non-interactive`
+
+Use `--non-interactive` (or `EYS_NON_INTERACTIVE=1` in the env file) for every run nobody is watching: cron, launchd, a container. Without it, a run that has no usable token starts the browser sign-in and waits for Google's redirect forever, so a cron job hangs and the next run piles up behind it.
+
+With it, a valid cached token is used and an expired one is refreshed, exactly as before. Only when a sign-in would be needed (no token file, an unusable one, a refresh Google rejects, or a token with no refresh token) the run stops at once instead: exit code `3`, one `error:` line, nothing written (no output files, no token, no output dir). A missing or ambiguous client file doesn't change this; it is never opened, and the search only decides whether the printed command names one. A network error during the refresh is still exit 1, because the token may be fine on the next run.
+
+While the OAuth app is in **Testing**, Google expires its refresh tokens after about 7 days, so a scheduled run fails like this about once a week. Publish the app (OAuth consent screen → **Publish app**) to stop it. A failed scheduled run looks like this in the cron log:
+
+```
+error: token refresh failed (('invalid_grant: Token has been expired or revoked.', {'error': 'invalid_grant', 'error_description': 'Token has been expired or revoked.'})); the token needs a fresh interactive sign-in and --non-interactive is set (from EYS_NON_INTERACTIVE in /Users/jay/.config/export-youtube-subscriptions/export-youtube-subscriptions.env); run once by hand: EYS_NON_INTERACTIVE=0 /Users/jay/repos/export-youtube-subscriptions/export-youtube-subscriptions --env-file /Users/jay/.config/export-youtube-subscriptions/export-youtube-subscriptions.env --output-dir /Users/jay/notes/pages --client-secrets /Users/jay/repos/export-youtube-subscriptions/client_secret_123-abc.apps.googleusercontent.com.json --token /Users/jay/.config/export-youtube-subscriptions/token.json
+```
+
+Run the command at the end of the line once in a terminal (add `--no-browser --auth-port PORT` on a headless host, see [Headless sign-in](#headless-sign-in)). It signs in, caches the token where the scheduled run looks for it, and does a normal run into the same output dir. `EYS_NON_INTERACTIVE=0` in front overrides a `1` in the env file. The command pins, as absolute paths, everything the scheduled run may have taken from its own environment or working directory: the env file it read (`--env-file`), the output dir (`--output-dir`), the client file (`--client-secrets`, also when the run found it by searching; left out when none or several are found, and the rerun then reports that) and the token (`--token`). So it does the same run from any directory. It starts the tool the way the scheduled run was started: under uv (`./export-youtube-subscriptions`, the uv shebang) it is the executable alone; without uv (`python3 export-youtube-subscriptions`, a venv's Python) it names that interpreter first, because the uv shebang fails on a host without uv. Alert on exit code 3 to know when this is needed.
 
 Every run prints which env file was loaded, the resolved output directory and where it came from, the OAuth client file, then a summary for each file, for example:
 
@@ -96,17 +111,20 @@ Exit codes:
 - `1`: API, auth or network error (including a token refresh that fails on the network). No files are touched.
 - `2`: the run refused or failed. Every case:
   - a bad option, or a `--date` that isn't a real date as `YYYY-MM-DD`;
+  - an `EYS_NON_INTERACTIVE` value (environment or env file) that isn't one of `1`, `true`, `yes`, `on`, `0`, `false`, `no`, `off`;
   - an env file that is malformed or can't be read (permissions, not UTF-8), whether named or found automatically; or one named with `--env-file` or `$EYS_ENV_FILE` that doesn't exist;
   - an output dir that exists but isn't a directory, or can't be created;
   - an `overrides.txt` that is malformed or can't be read;
   - an existing `musicians.md` or `youtubers.md` can't be read (permissions, a directory, not UTF-8). This is checked before the fetch, so it costs no API quota and opens no sign-in;
   - a `--from-json` fixture that is missing, isn't JSON or has the wrong shape;
   - the Google client libraries are not installed (the message says how to install them);
-  - missing or invalid OAuth client secrets (no file, several `*client_secret*.json` files in the directory searched, or not a Desktop-app client JSON) when a sign-in is needed;
+  - missing or invalid OAuth client secrets (no file, several `*client_secret*.json` files in the directory searched, or not a Desktop-app client JSON) when a sign-in is needed (with `--non-interactive` that run exits 3 instead);
   - a safety guard tripped: the empty-list guard (see [Safety](#safety)) or the drop guard (below);
   - a file can't be written, including an existing file that became unreadable or not UTF-8 during the sign-in (each file is read again just before the write).
 
   In every case except the last, no files are touched. A write has two phases. First every changed file is written to a temp file next to it; if that fails (disk full, permissions), the temp files are removed and no file is replaced. Then the temp files are renamed over the real files, one at a time. Each rename is atomic, the set is not, so a failure between them leaves the run **half applied**: some files replaced, others not. Either way the error names the file that failed; fix the cause and rerun. With `--apply-overrides` the renames are ordered so that every moved line is in at least one file at every point; after a failed rename a moved line can be in both. When lines move both ways there are three renames: the first file is put in place twice, the first time still holding the lines it gives away, so a failure on the last rename leaves both files replaced and those lines in both. On any write failure during a move, the error also prints each moved line in full. Rerun with `--apply-overrides` to finish the move: it drops a moved copy that is byte-identical to the line already in place (see [Overrides](#overrides) for the one case where both copies stay).
+
+- `3`: `--non-interactive` is set and the token needs a fresh interactive sign-in (see [Scheduled runs](#scheduled-runs---non-interactive)). No files are touched.
 
 **Drop guard.** A partial API result would mark every channel it left out as missing. So a run refuses, before it writes anything, when it would newly mark more than max(5, 20%) of the listed channels missing. It prints the count and the threshold and exits with code 2:
 
@@ -137,6 +155,7 @@ cp export-youtube-subscriptions.env.example export-youtube-subscriptions.env
 | `EYS_OUTPUT_DIR` | `--output-dir` | current directory |
 | `EYS_CLIENT_SECRETS` | `--client-secrets` | the one `*client_secret*.json` in the current directory, else next to the executable; several in one directory is an error |
 | `EYS_TOKEN_PATH` | `--token` | `~/.config/export-youtube-subscriptions/token.json` |
+| `EYS_NON_INTERACTIVE` | `--non-interactive` | off. On: `1`, `true`, `yes`, `on`; off: `0`, `false`, `no`, `off` (case-insensitive). Anything else is exit 2. The flag can only turn it on; `EYS_NON_INTERACTIVE=0` in the environment turns off a `1` in the env file |
 
 **Which file is read.** The first one found, and only that one:
 
