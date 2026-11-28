@@ -90,6 +90,7 @@ On the first run, a browser opens for Google sign-in. The token is cached at `~/
 | `--env-file PATH` | see [Env file](#env-file) | Settings file to read |
 | `--no-browser` | off | Print the auth URL instead of opening a browser |
 | `--auth-port PORT` | `0` | Local port that receives Google's sign-in redirect. `0` picks a random free port. Set it on a headless host (see [Headless sign-in](#headless-sign-in)) |
+| `--auth-bind ADDR` | `$EYS_AUTH_BIND`, else `localhost` | IPv4 address or hostname the sign-in server listens on. The redirect URL stays `http://localhost:<port>/`. The Docker `auth` mode sets `0.0.0.0` (see [First sign-in](#first-sign-in-auth)). On a host, keep `localhost`: `0.0.0.0` opens the port to your network while the sign-in waits. IPv6 addresses are refused (exit 2): the library's sign-in server is IPv4 only |
 | `--non-interactive` | `$EYS_NON_INTERACTIVE`, else off | Never start a browser sign-in. If the cached token is missing or can't be refreshed, exit 3 with the command to run by hand (see [Scheduled runs](#scheduled-runs---non-interactive)) |
 | `--dry-run` | off | Compute and print the summary without writing anything |
 | `--allow-empty` | off | Accept an empty subscription list (see Safety). Implies `--allow-drop` |
@@ -151,6 +152,7 @@ Exit codes:
 - `2`: the run refused or failed. Every case:
   - a bad option, or a `--date` that isn't a real date as `YYYY-MM-DD`;
   - an `EYS_NON_INTERACTIVE` value (environment or env file) that isn't one of `1`, `true`, `yes`, `on`, `0`, `false`, `no`, `off`;
+  - an `--auth-bind` or `EYS_AUTH_BIND` value that isn't an IPv4 address or a hostname (an IPv6 address, a URL, spaces). A hostname that doesn't resolve fails only when a sign-in starts, with exit 1;
   - an env file that is malformed or can't be read (permissions, not UTF-8), whether named or found automatically; or one named with `--env-file` or `$EYS_ENV_FILE` that doesn't exist;
   - an output dir that exists but isn't a directory, or can't be created;
   - an `overrides.txt` that is malformed or can't be read;
@@ -297,7 +299,7 @@ The image runs the tool on a built-in schedule. It is built locally and is not p
 |---|---|
 | `cron [ARGS...]` (default) | Writes a crontab from `EYS_CRON_SCHEDULE`, checks it, and runs supercronic in the foreground. Each scheduled run is `run ARGS...` |
 | `run [ARGS...]` | One non-interactive run now. `ARGS` go to the tool, for example `run --dry-run -v`. `run --help` prints the tool's options |
-| `auth [ARGS...]` | Interactive sign-in: `--no-browser --auth-port $EYS_AUTH_PORT`. Writes `/config/token.json`, then does a normal run |
+| `auth [ARGS...]` | Interactive sign-in: `--no-browser --auth-port $EYS_AUTH_PORT --auth-bind $EYS_AUTH_BIND`. Writes `/config/token.json`, then does a normal run |
 | `--help`, `-h` | Prints the modes, settings and examples (`docker run --rm export-youtube-subscriptions:local --help`) |
 
 | Setting (container environment) | Default | Meaning |
@@ -306,8 +308,9 @@ The image runs the tool on a built-in schedule. It is built locally and is not p
 | `TZ` | `UTC` | Timezone for the schedule and for the dates in markers. tzdata is in the image; `cron` mode refuses a name not in `/usr/share/zoneinfo` |
 | `EYS_RUN_ON_START` | off | `1`/`true`/`yes`/`on`: run once at container start, then follow the schedule. A failed start run is logged and the schedule still starts |
 | `EYS_AUTH_PORT` | `8765` | Port that receives Google's sign-in redirect in `auth` mode |
+| `EYS_AUTH_BIND` | `0.0.0.0` | Address the sign-in server listens on in `auth` mode: every address in the container, so the published port reaches it. Set `localhost` with `--network host` (see [First sign-in](#first-sign-in-auth)) |
 
-Set these in the container's environment (`environment:` in compose, `docker run -e`), not in the tool's env file, which warns about keys it doesn't know. An `export-youtube-subscriptions.env` in `/config` is read when present (the entrypoint sets `EYS_ENV_FILE` to it). The image's own `EYS_OUTPUT_DIR` and `EYS_TOKEN_PATH` are real environment variables, so they beat the values in that file (see [Env file](#env-file)).
+Set these in the container's environment (`environment:` in compose, `docker run -e`), not in the tool's env file, which warns about keys it doesn't know. `EYS_AUTH_BIND` is a key the tool knows, but in `auth` mode the entrypoint passes it as `--auth-bind`, so an `EYS_AUTH_BIND` in the env file in `/config` is not used there; set it with `-e`. An `export-youtube-subscriptions.env` in `/config` is read when present (the entrypoint sets `EYS_ENV_FILE` to it). The image's own `EYS_OUTPUT_DIR` and `EYS_TOKEN_PATH` are real environment variables, so they beat the values in that file (see [Env file](#env-file)).
 
 ### Build
 
@@ -333,8 +336,8 @@ The container prints `Please visit this URL to authorize this application: https
 
 - Publish the port with the same number on both sides, because the redirect URL names the port the tool listens on. `127.0.0.1:` keeps it off your network. If 8765 is taken, use another one in both places: `-e EYS_AUTH_PORT=8766 -p 127.0.0.1:8766:8766`.
 - Docker on a headless host: on your laptop run `ssh -L 8765:localhost:8765 <host>`, run the same `docker run -it ...` command in that session, and open the URL in the laptop's browser (as in [Headless sign-in](#headless-sign-in)).
-- Why the entrypoint relays the port: the tool's sign-in server listens on `127.0.0.1` inside the container, and a published port arrives on the container's network address instead, so with `-p` alone the browser would get an empty reply. In `auth` mode the entrypoint starts a small relay on the container's address and the same port, which forwards to `127.0.0.1`. It runs only in `auth` mode and stops with the container. If it finds no address to listen on, it prints `entrypoint: warning: sign-in relay listens on no address`, and the published port gets no answer.
-- Don't run `auth` with `--network host`: the relay would then listen on the host's network addresses, not just behind `-p 127.0.0.1:`.
+- Why `auth` binds `0.0.0.0`: a published port arrives on the container's own network address, not on its `127.0.0.1`, so a sign-in server on `localhost` would leave the browser with an empty reply. `auth` mode passes `--auth-bind 0.0.0.0` (from `EYS_AUTH_BIND`), and `-p 127.0.0.1:` keeps the port on the host's loopback. The redirect URL is still `http://localhost:8765/`. The server stops listening once the redirect arrives.
+- With `--network host` there is no container network in between, so `0.0.0.0` is every address of the host, including your LAN, for as long as the sign-in waits. Keep the server on loopback there: `docker run -it --rm --network host -e EYS_AUTH_BIND=localhost ... auth` (or `auth --auth-bind localhost`; arguments after `auth` come last and win). `-p` is ignored with `--network host`.
 
 ### Run on a schedule: `docker compose up -d`
 
@@ -404,6 +407,7 @@ cp export-youtube-subscriptions.env.example export-youtube-subscriptions.env
 | `EYS_CLIENT_SECRETS` | `--client-secrets` | the one `*client_secret*.json` in the current directory, else next to the executable; several in one directory is an error |
 | `EYS_TOKEN_PATH` | `--token` | `~/.config/export-youtube-subscriptions/token.json` |
 | `EYS_NON_INTERACTIVE` | `--non-interactive` | off. On: `1`, `true`, `yes`, `on`; off: `0`, `false`, `no`, `off` (case-insensitive). Anything else is exit 2. The flag can only turn it on; `EYS_NON_INTERACTIVE=0` in the environment turns off a `1` in the env file |
+| `EYS_AUTH_BIND` | `--auth-bind` | `localhost`. An IPv4 address or a hostname; anything else is exit 2. Used only when a sign-in starts |
 
 **Which file is read.** The first one found, and only that one:
 

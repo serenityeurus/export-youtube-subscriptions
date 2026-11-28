@@ -25,6 +25,11 @@ from typing import Callable, Dict, Iterable, List, NamedTuple, Optional, Sequenc
 from urllib.parse import unquote
 
 SCOPES = ["https://www.googleapis.com/auth/youtube.readonly"]
+# --auth-bind / EYS_AUTH_BIND: where the sign-in server listens. An IPv4
+# address or a hostname (letters, digits, dots, dashes); the library's server
+# is IPv4 only, so IPv6 literals (anything with ":") are refused.
+DEFAULT_AUTH_BIND = "localhost"
+_BIND_ADDR_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?")
 
 MUSICIAN = "musician"
 YOUTUBER = "youtuber"
@@ -983,9 +988,13 @@ def get_credentials(
     open_browser: bool = True,
     auth_port: int = 0,
     interactive: bool = True,
+    auth_bind: str = DEFAULT_AUTH_BIND,
 ):
     """``client_secrets`` is a path, or a callable returning one (a
     ClientSecretsLocator) that is only called if the OAuth flow must run.
+
+    ``auth_bind`` (--auth-bind) is the address the sign-in server listens on;
+    the redirect URL Google sends the browser to stays http://localhost:PORT/.
 
     ``interactive=False`` (--non-interactive): a valid or refreshable token
     works as usual, but where the flow would run, SignInRequiredError is
@@ -1043,7 +1052,13 @@ def get_credentials(
     # Either way it then waits for Google's redirect on http://localhost:<port>;
     # port 0 picks a random free one. On a headless host the browser runs on
     # another machine, so --auth-port fixes the port for an `ssh -L` forward.
-    creds = flow.run_local_server(port=auth_port, open_browser=open_browser)
+    # host is the name in the redirect URL; bind_addr is where the server
+    # listens. They differ in a container: the browser opens localhost on the
+    # host, and the published port (-p) arrives on the container's own
+    # address, so the Docker auth mode binds 0.0.0.0. bind_addr="localhost"
+    # is what the library does without it (it binds `bind_addr or host`, and
+    # also holds ::1 when that is "localhost").
+    creds = flow.run_local_server(host="localhost", bind_addr=auth_bind, port=auth_port, open_browser=open_browser)
     _save_token(token_path, creds)
     return creds
 
@@ -1054,6 +1069,7 @@ def build_youtube(
     open_browser: bool = True,
     auth_port: int = 0,
     interactive: bool = True,
+    auth_bind: str = DEFAULT_AUTH_BIND,
 ):
     """Authenticate and build the real ``youtube`` v3 resource.
 
@@ -1063,7 +1079,7 @@ def build_youtube(
     try:
         from googleapiclient.discovery import build
 
-        creds = get_credentials(client_secrets, token_path, open_browser, auth_port, interactive)
+        creds = get_credentials(client_secrets, token_path, open_browser, auth_port, interactive, auth_bind)
     except ImportError as e:
         raise UsageError(
             f"Google client libraries are not installed ({e}); run ./export-youtube-subscriptions "
@@ -1079,11 +1095,12 @@ def fetch_from_api(
     youtube=None,
     auth_port: int = 0,
     interactive: bool = True,
+    auth_bind: str = DEFAULT_AUTH_BIND,
 ) -> List[Channel]:
     """Fetch via the API. ``youtube`` injects a ready resource (tests use a
     fake); without it the real one is built, which authenticates first."""
     if youtube is None:
-        youtube = build_youtube(client_secrets, token_path, open_browser, auth_port, interactive)
+        youtube = build_youtube(client_secrets, token_path, open_browser, auth_port, interactive, auth_bind)
     return fetch_channels(youtube)
 
 
@@ -1097,7 +1114,8 @@ ENV_OUTPUT_DIR = "EYS_OUTPUT_DIR"
 ENV_CLIENT_SECRETS = "EYS_CLIENT_SECRETS"
 ENV_TOKEN_PATH = "EYS_TOKEN_PATH"
 ENV_NON_INTERACTIVE = "EYS_NON_INTERACTIVE"
-ENV_KEYS = (ENV_OUTPUT_DIR, ENV_CLIENT_SECRETS, ENV_TOKEN_PATH, ENV_NON_INTERACTIVE)
+ENV_AUTH_BIND = "EYS_AUTH_BIND"
+ENV_KEYS = (ENV_OUTPUT_DIR, ENV_CLIENT_SECRETS, ENV_TOKEN_PATH, ENV_NON_INTERACTIVE, ENV_AUTH_BIND)
 # Keys whose values are paths: relative values in an env file are resolved
 # against the env file's own directory (not the cwd), so the file behaves the
 # same from cron, launchd or an interactive shell.
@@ -1246,6 +1264,7 @@ class Settings:
     unknown_keys: List[str] = field(default_factory=list)  # env-file keys we don't read
     client_secrets_search: Tuple[str, ...] = ()  # cwd, then the executable's dir (deduplicated)
     non_interactive: bool = False  # never start a sign-in; exit EXIT_SIGN_IN_REQUIRED instead
+    auth_bind: str = DEFAULT_AUTH_BIND  # address the sign-in server listens on
 
 
 def client_secrets_search_dirs(script_dir: str, cwd: Optional[str] = None) -> Tuple[str, ...]:
@@ -1308,6 +1327,29 @@ def resolve_settings(args, environ=None, script_dir: Optional[str] = None) -> Se
         sources[name] = "default"
         return False
 
+    def pick_bind_addr(name: str, flag_value: Optional[str], key: str) -> str:
+        # Not a path: no ~/$HOME expansion. Surrounding whitespace is dropped
+        # and a blank value counts as unset, as for the boolean settings.
+        for value, src in (
+            (flag_value, f"--{name}"),
+            (environ.get(key), f"${key}"),
+            (file_values.get(key), f"{key} in {env_file}"),
+        ):
+            address = (value or "").strip()
+            if not address:
+                continue
+            # The library's sign-in server is a wsgiref (IPv4-only) server, so
+            # an IPv6 literal would fail only once a sign-in starts, as exit 1.
+            if not _BIND_ADDR_RE.fullmatch(address):
+                raise UsageError(
+                    f"{key} (--{name}) must be an IPv4 address or a hostname, such as localhost or 0.0.0.0 "
+                    f"(the sign-in server listens on IPv4 only), got {value!r} (from {src})"
+                )
+            sources[name] = src
+            return address
+        sources[name] = "default"
+        return DEFAULT_AUTH_BIND
+
     return Settings(
         output_dir=pick("output-dir", args.output_dir, ENV_OUTPUT_DIR, "."),
         client_secrets=pick("client-secrets", args.client_secrets, ENV_CLIENT_SECRETS, None),
@@ -1317,6 +1359,7 @@ def resolve_settings(args, environ=None, script_dir: Optional[str] = None) -> Se
         unknown_keys=unknown_env_keys(file_values),
         client_secrets_search=client_secrets_search_dirs(script_dir),
         non_interactive=pick_bool("non-interactive", getattr(args, "non_interactive", False), ENV_NON_INTERACTIVE),
+        auth_bind=pick_bind_addr("auth-bind", getattr(args, "auth_bind", None), ENV_AUTH_BIND),
     )
 
 
@@ -1521,6 +1564,14 @@ def build_parser() -> argparse.ArgumentParser:
         "set it on a headless host so it can be forwarded with ssh -L",
     )
     p.add_argument(
+        "--auth-bind",
+        metavar="ADDR",
+        default=None,
+        help=f"IPv4 address or hostname the sign-in server listens on (default: ${ENV_AUTH_BIND}, else "
+        f"{DEFAULT_AUTH_BIND}); the redirect URL stays http://localhost:PORT/. 0.0.0.0 is for a container "
+        "with a published port; on a host it opens the port to your network",
+    )
+    p.add_argument(
         "--non-interactive",
         action="store_true",
         help=f"never start a browser sign-in (cron, containers): if the cached token is missing or can't be "
@@ -1622,6 +1673,7 @@ def main(
                 youtube=youtube,
                 auth_port=args.auth_port,
                 interactive=not settings.non_interactive,
+                auth_bind=settings.auth_bind,
             )
     except SignInRequiredError as e:  # before the fetch and any write: nothing touched
         hint = sign_in_hint(settings)

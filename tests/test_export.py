@@ -1662,6 +1662,13 @@ class FakeCreds:
         return json.dumps({"refresh_token": self.refresh_token})
 
 
+def server_call(port, open_browser, bind_addr="localhost"):
+    """The run_local_server call FakeGoogle records: the redirect URL host is
+    always localhost; bind_addr is --auth-bind (#32)."""
+    kwargs = {"host": "localhost", "bind_addr": bind_addr, "port": port, "open_browser": open_browser}
+    return ("run_local_server", kwargs)
+
+
 class FakeGoogle:
     """Just enough of google-auth / google-auth-oauthlib / googleapiclient to
     run get_credentials() and build_youtube() offline, recording what they ask for."""
@@ -1760,7 +1767,7 @@ class Issue4AuthTests(unittest.TestCase):
         creds, _ = self.credentials()
         self.assertIs(creds, google.fresh)
         self.assertEqual(google.calls[0], ("flow", self.secrets, self.READONLY))
-        self.assertEqual(google.calls[1], ("run_local_server", {"port": 0, "open_browser": True}))
+        self.assertEqual(google.calls[1], server_call(0, True))
         self.assertEqual(json.loads(eys.read_text(self.token)), {"refresh_token": "refresh-token"})
         self.assertEqual(self.mode(self.token), 0o600)
         self.assertEqual(self.mode(os.path.dirname(self.token)), 0o700)
@@ -1768,7 +1775,7 @@ class Issue4AuthTests(unittest.TestCase):
     def test_no_browser_prints_url_instead(self):
         google = self.install(FakeGoogle())
         self.credentials(open_browser=False)
-        self.assertEqual(google.calls[1], ("run_local_server", {"port": 0, "open_browser": False}))
+        self.assertEqual(google.calls[1], server_call(0, False))
 
     def test_valid_cached_token_needs_no_flow_and_no_client_secrets(self):
         self.cache_token()
@@ -1863,7 +1870,7 @@ class Issue4AuthTests(unittest.TestCase):
         code, out, err = self.run_cli("--client-secrets", self.secrets, "--no-browser")
         self.assertEqual((code, err), (0, ""))
         self.assertIn("fetched 3 subscriptions", out)
-        self.assertEqual(google.calls[1], ("run_local_server", {"port": 0, "open_browser": False}))
+        self.assertEqual(google.calls[1], server_call(0, False))
         service, version, kwargs = google.calls[2][1:]
         self.assertEqual((service, version, kwargs["credentials"]), ("youtube", "v3", google.fresh))
         default_token = os.path.join(self.sandbox, "xdg", "export-youtube-subscriptions", "token.json")
@@ -1874,7 +1881,7 @@ class Issue4AuthTests(unittest.TestCase):
         google = self.install(FakeGoogle(resource=FakeYouTube(1)))
         code, _, _ = self.run_cli("--client-secrets", self.secrets, "--token", self.token)
         self.assertEqual(code, 0)
-        self.assertEqual(google.calls[1], ("run_local_server", {"port": 0, "open_browser": True}))
+        self.assertEqual(google.calls[1], server_call(0, True))
         self.assertEqual(self.mode(self.token), 0o600)
         self.assertFalse(os.path.exists(os.path.join(self.sandbox, "xdg")))
 
@@ -2760,20 +2767,20 @@ class Issue11AuthPortTests(unittest.TestCase):
     def test_get_credentials_passes_the_port(self):
         google = self.install(FakeGoogle())
         self.credentials(open_browser=False, auth_port=8765)
-        self.assertEqual(google.calls[1], ("run_local_server", {"port": 8765, "open_browser": False}))
+        self.assertEqual(google.calls[1], server_call(8765, False))
 
     def test_cli_auth_port_reaches_run_local_server(self):
         google = self.install(FakeGoogle(resource=FakeYouTube(1)))
         code, _, err = self.run_cli("--client-secrets", self.secrets, "--no-browser", "--auth-port", "8765")
         self.assertEqual((code, err), (0, ""))
-        self.assertEqual(google.calls[1], ("run_local_server", {"port": 8765, "open_browser": False}))
+        self.assertEqual(google.calls[1], server_call(8765, False))
 
     def test_cli_default_auth_port_is_0_random(self):
         self.assertEqual(eys.build_parser().parse_args([]).auth_port, 0)
         google = self.install(FakeGoogle(resource=FakeYouTube(1)))
         code, _, _ = self.run_cli("--client-secrets", self.secrets)
         self.assertEqual(code, 0)
-        self.assertEqual(google.calls[1], ("run_local_server", {"port": 0, "open_browser": True}))
+        self.assertEqual(google.calls[1], server_call(0, True))
 
     def test_out_of_range_or_non_numeric_port_is_usage_error(self):
         for bad in ("-1", "65536", "http", "", "80.5"):
@@ -4195,16 +4202,13 @@ class Issue26DockerDocsTests(unittest.TestCase):
         # The smoke test covers the two cases from the review.
         self.assertIn("'* * * * * #x' '* * * * * echo x'", self.makefile)
 
-    def test_tz_signals_and_relay_notes(self):
+    def test_tz_and_signal_notes(self):
         docs = " ".join(self.docker.split())
         self.assertIn("refuses a name not in `/usr/share/zoneinfo`", docs)
         self.assertIn('[ -f "/usr/share/zoneinfo/$TZ" ]', self.entrypoint)
         self.assertIn("passes SIGTERM (and Ctrl-C) on to the tool", docs)
         self.assertIn('kill -TERM "$child"', self.entrypoint)
         self.assertRegex(self.entrypoint, r"(?m)^\s*trap 'stop_child 143' TERM$")
-        self.assertIn("Don't run `auth` with `--network host`", docs)
-        self.assertIn("sign-in relay listens on no address", docs)
-        self.assertIn("sign-in relay listens on no address", self.entrypoint)
 
     def test_never_firing_schedule_is_refused(self):
         # Review #48 B2: "0 0 31 2 *" passes `supercronic -test`, then its next
@@ -4232,6 +4236,176 @@ class Issue26DockerDocsTests(unittest.TestCase):
         self.assertIn("stopped during the start run", self.entrypoint)
         # N9: a TZ file must be a compiled zone (TZif), not leapseconds etc.
         self.assertIn("TZif", self.entrypoint)
+
+
+class Issue32AuthBindTests(unittest.TestCase):
+    """--auth-bind / EYS_AUTH_BIND: the address the sign-in server listens on,
+    passed to run_local_server as bind_addr. The redirect URL keeps
+    host="localhost", because that is what the browser opens."""
+
+    setUp = Issue4AuthTests.setUp
+    install = Issue4AuthTests.install
+    credentials = Issue4AuthTests.credentials
+
+    def run_cli(self, *argv, environ=None, env_file=None):
+        home = os.path.join(self.sandbox, "home")
+        script_dir = os.path.join(self.sandbox, "bin")
+        os.makedirs(script_dir, exist_ok=True)
+        if env_file is not None:
+            with open(os.path.join(script_dir, eys.ENV_FILENAME), "w", encoding="utf-8") as handle:
+                handle.write(env_file)
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = eys.main(
+                ["--output-dir", os.path.join(self.sandbox, "out"), "--date", TODAY, *argv],
+                environ={"HOME": home, "XDG_CONFIG_HOME": os.path.join(self.sandbox, "xdg"), **(environ or {})},
+                script_dir=script_dir,
+            )
+        return code, out.getvalue(), err.getvalue()
+
+    def server_kwargs(self, google):
+        calls = [call for call in google.calls if call[0] == "run_local_server"]
+        self.assertEqual(len(calls), 1, google.calls)
+        return calls[0][1]
+
+    def cli_bind(self, *argv, environ=None, env_file=None):
+        google = self.install(FakeGoogle(resource=FakeYouTube(1)))
+        code, _, err = self.run_cli("--client-secrets", self.secrets, "--no-browser", *argv,
+                                    environ=environ, env_file=env_file)
+        self.assertEqual((code, err), (0, ""))
+        kwargs = self.server_kwargs(google)
+        self.assertEqual(kwargs["host"], "localhost")  # the redirect URL never changes
+        return kwargs["bind_addr"]
+
+    def test_get_credentials_default_binds_localhost(self):
+        google = self.install(FakeGoogle())
+        self.credentials(open_browser=False, auth_port=8765)
+        self.assertEqual(
+            self.server_kwargs(google),
+            {"host": "localhost", "bind_addr": "localhost", "port": 8765, "open_browser": False},
+        )
+
+    def test_get_credentials_passes_the_bind_address(self):
+        google = self.install(FakeGoogle())
+        self.credentials(open_browser=False, auth_port=8765, auth_bind="0.0.0.0")
+        self.assertEqual(
+            self.server_kwargs(google),
+            {"host": "localhost", "bind_addr": "0.0.0.0", "port": 8765, "open_browser": False},
+        )
+
+    def test_cli_default_stays_localhost(self):
+        self.assertIsNone(eys.build_parser().parse_args([]).auth_bind)
+        self.assertEqual(self.cli_bind(), "localhost")
+
+    def test_cli_flag_reaches_run_local_server(self):
+        self.assertEqual(self.cli_bind("--auth-bind", "0.0.0.0"), "0.0.0.0")
+        self.assertEqual(self.cli_bind("--auth-bind", "127.0.0.1"), "127.0.0.1")
+
+    def test_env_var_and_env_file_reach_run_local_server(self):
+        self.assertEqual(self.cli_bind(environ={"EYS_AUTH_BIND": "0.0.0.0"}), "0.0.0.0")
+        # A known key in the env file: no unknown-key warning (cli_bind checks err is empty).
+        self.assertEqual(self.cli_bind(env_file="EYS_AUTH_BIND=10.0.0.5\n"), "10.0.0.5")
+
+    def test_precedence_flag_env_file_default(self):
+        self.assertEqual(
+            self.cli_bind("--auth-bind", "127.0.0.1", environ={"EYS_AUTH_BIND": "0.0.0.0"},
+                          env_file="EYS_AUTH_BIND=10.0.0.5\n"),
+            "127.0.0.1",
+        )
+        self.assertEqual(self.cli_bind(environ={"EYS_AUTH_BIND": "0.0.0.0"}, env_file="EYS_AUTH_BIND=10.0.0.5\n"),
+                         "0.0.0.0")
+        # The last flag wins, so `docker run IMAGE auth --auth-bind localhost`
+        # beats the entrypoint's own --auth-bind.
+        self.assertEqual(self.cli_bind("--auth-bind", "0.0.0.0", "--auth-bind", "localhost"), "localhost")
+
+    def test_empty_value_is_unset(self):
+        self.assertEqual(self.cli_bind("--auth-bind", "", environ={"EYS_AUTH_BIND": ""}), "localhost")
+        self.assertEqual(self.cli_bind(environ={"EYS_AUTH_BIND": "  "}), "localhost")
+
+    def test_surrounding_whitespace_is_ignored(self):
+        self.assertEqual(self.cli_bind(environ={"EYS_AUTH_BIND": " 0.0.0.0 "}), "0.0.0.0")
+
+    def test_bad_address_is_exit_2_before_any_google_call(self):
+        # The sign-in server is IPv4 only (wsgiref), so an IPv6 literal would
+        # only fail at the sign-in, as exit 1; refuse it, and garbage, up front.
+        for source, kwargs in (
+            ("--auth-bind", {"argv": ("--auth-bind", "::")}),
+            ("$EYS_AUTH_BIND", {"environ": {"EYS_AUTH_BIND": "[::1]"}}),
+            ("EYS_AUTH_BIND in", {"env_file": "EYS_AUTH_BIND='0.0.0.0 ; rm'\n"}),
+            ("--auth-bind", {"argv": ("--auth-bind", "http://localhost")}),
+            ("--auth-bind", {"argv": ("--auth-bind", "local host")}),
+        ):
+            with self.subTest(source, **{k: str(v) for k, v in kwargs.items()}):
+                google = self.install(FakeGoogle(resource=FakeYouTube(1)))
+                code, out, err = self.run_cli("--client-secrets", self.secrets, *kwargs.get("argv", ()),
+                                              environ=kwargs.get("environ"), env_file=kwargs.get("env_file", ""))
+                self.assertEqual((code, out), (2, ""))
+                self.assertIn("error: EYS_AUTH_BIND", err)
+                self.assertIn(f"(from {source}", err)
+                self.assertIn("IPv4 address or a hostname", err)
+                self.assertEqual(google.calls, [])
+
+    def test_hostnames_and_ipv4_are_accepted(self):
+        for good in ("localhost", "0.0.0.0", "127.0.0.1", "192.168.1.20", "my-host.local"):
+            with self.subTest(good):
+                self.assertEqual(self.cli_bind("--auth-bind", good), good)
+
+    def test_non_interactive_run_never_reaches_the_server(self):
+        google = self.install(FakeGoogle(resource=FakeYouTube(1)))
+        code, _, _ = self.run_cli("--client-secrets", self.secrets, "--non-interactive", "--auth-bind", "0.0.0.0")
+        self.assertEqual(code, eys.EXIT_SIGN_IN_REQUIRED)
+        self.assertNotIn("run_local_server", google.names())
+
+    def test_help_documents_flag_and_env(self):
+        text = " ".join(eys.build_parser().format_help().split())
+        self.assertIn("--auth-bind ADDR", text)
+        self.assertIn("$EYS_AUTH_BIND", text)
+        self.assertIn("localhost", text)
+        self.assertIn("EYS_AUTH_BIND", eys.ENV_KEYS)
+        self.assertNotIn("EYS_AUTH_BIND", eys.ENV_PATH_KEYS)
+
+
+class Issue32AuthBindDocsTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        def read(name):
+            with open(os.path.join(REPO_DIR, name), encoding="utf-8") as handle:
+                return handle.read()
+
+        cls.readme = read("README.md")
+        cls.entrypoint = read(os.path.join("docker", "entrypoint.sh"))
+        cls.example_env = read("export-youtube-subscriptions.env.example")
+        start = cls.readme.index("\n## Docker\n")
+        cls.docker = " ".join(cls.readme[start:cls.readme.index("\n## ", start + 1)].split())
+
+    def test_readme_options_and_env_tables(self):
+        self.assertIn("| `--auth-bind ADDR` | `$EYS_AUTH_BIND`, else `localhost` |", self.readme)
+        self.assertIn("| `EYS_AUTH_BIND` | `--auth-bind` |", self.readme)
+
+    def test_env_example_lists_the_key(self):
+        # ENV-02, in the part the tool itself reads (before the Docker-only block).
+        tool_part = self.example_env[:self.example_env.index("# Docker only")]
+        self.assertRegex(tool_part, r"(?m)^#EYS_AUTH_BIND=localhost$")
+        self.assertIn("--network host", self.example_env)
+
+    def test_relay_is_gone(self):
+        self.assertNotIn("start_auth_relay", self.entrypoint)
+        self.assertNotIn("relay", self.entrypoint.lower())
+        self.assertNotIn("relay", self.readme.lower())
+        self.assertNotIn("socket", self.entrypoint)
+
+    def test_auth_mode_binds_all_container_addresses(self):
+        self.assertIn('--auth-bind "${EYS_AUTH_BIND:-0.0.0.0}"', self.entrypoint)
+        exec_line = (
+            '\texec python "$App" --no-browser --auth-port "$auth_port" '
+            '--auth-bind "${EYS_AUTH_BIND:-0.0.0.0}" "$@"\n'
+        )
+        self.assertIn("\n" + exec_line, self.entrypoint)  # ARGS last, so `auth --auth-bind X` wins
+
+    def test_network_host_caveat(self):
+        self.assertIn("`--network host`", self.docker)
+        self.assertIn("-e EYS_AUTH_BIND=localhost", self.docker)
+        self.assertIn("| `EYS_AUTH_BIND` | `0.0.0.0` |", self.docker)
 
 
 if __name__ == "__main__":

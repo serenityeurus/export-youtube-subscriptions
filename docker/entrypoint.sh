@@ -26,11 +26,12 @@ Modes:
                    ARGS go to the tool, e.g. `run --dry-run -v`.
                    `run --help` prints the tool's own options.
   auth [ARGS...]   first or repeated sign-in, interactive: runs the tool with
-                   --no-browser --auth-port $EYS_AUTH_PORT, prints the Google
-                   URL, waits for the redirect on that port, writes the token
-                   to /config/token.json, then does a normal run. Needs
-                   `-it` and the port published as the same number on both
-                   sides: -p 127.0.0.1:8765:8765.
+                   --no-browser --auth-port $EYS_AUTH_PORT --auth-bind
+                   $EYS_AUTH_BIND, prints the Google URL, waits for the
+                   redirect on that port, writes the token to
+                   /config/token.json, then does a normal run. Needs `-it`
+                   and the port published as the same number on both sides:
+                   -p 127.0.0.1:8765:8765.
   -h, --help, help print this help and exit 0.
 
 Environment:
@@ -49,6 +50,10 @@ Environment:
                      logged and the schedule starts anyway; docker stop
                      during it ends the container.
   EYS_AUTH_PORT      auth mode port for Google's redirect (default: 8765)
+  EYS_AUTH_BIND      auth mode address the sign-in server listens on
+                     (default: 0.0.0.0, every address in the container, so a
+                     published port reaches it). With --network host, set
+                     it to localhost: 0.0.0.0 would be the host's network.
   Set by the image, read by the tool:
   EYS_OUTPUT_DIR     /data (the output volume)
   EYS_TOKEN_PATH     /config/token.json
@@ -148,77 +153,6 @@ run_once() {
 	return "$run_status"
 }
 
-# Google redirects the browser to http://localhost:PORT/. The tool's sign-in
-# server listens on 127.0.0.1 inside the container only, and a published port
-# (-p) arrives on the container's network address instead, so nothing would
-# answer. This relay listens on the container's non-loopback addresses on the
-# same port and copies bytes to 127.0.0.1:PORT. It dies with the container.
-start_auth_relay() {
-	python - "$1" <<'EOF' &
-import socket
-import sys
-import threading
-
-
-def pipe(source, target):
-    try:
-        while True:
-            data = source.recv(65536)
-            if not data:
-                break
-            target.sendall(data)
-    except OSError:
-        pass
-    finally:
-        try:
-            target.shutdown(socket.SHUT_WR)
-        except OSError:
-            pass
-
-
-def serve(listener, port):
-    while True:
-        client, _ = listener.accept()
-        try:
-            upstream = socket.create_connection(("127.0.0.1", port), timeout=5)
-            upstream.settimeout(None)
-        except OSError:
-            client.close()  # the sign-in server is not listening (yet, or any more)
-            continue
-        threading.Thread(target=pipe, args=(client, upstream), daemon=True).start()
-        threading.Thread(target=pipe, args=(upstream, client), daemon=True).start()
-
-
-def main():
-    port = int(sys.argv[1])
-    try:
-        addresses = set(socket.gethostbyname_ex(socket.gethostname())[2])
-    except OSError:
-        addresses = set()
-    listening = 0
-    for address in sorted(a for a in addresses if not a.startswith("127.")):
-        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            listener.bind((address, port))
-            listener.listen(16)
-        except OSError as e:
-            print(f"entrypoint: warning: sign-in relay cannot listen on {address}:{port}: {e}", file=sys.stderr)
-            continue
-        threading.Thread(target=serve, args=(listener, port)).start()
-        listening += 1
-    if not listening:
-        print(
-            f"entrypoint: warning: sign-in relay listens on no address (found: {sorted(addresses) or 'none'}),"
-            f" so a published port {port} gets no answer; only a browser inside the container can sign in",
-            file=sys.stderr,
-        )
-
-
-main()
-EOF
-}
-
 # Refuse a schedule that never fires. "0 0 31 2 *" (or 30 Feb, or the 31st of
 # a 30-day month) passes `supercronic -test`, but its next run is the zero
 # time 0001-01-01; supercronic then loops without sleeping, at 100% CPU and
@@ -283,8 +217,13 @@ auth)
 	# A person is present: never refuse the sign-in, whatever the env file says.
 	EYS_NON_INTERACTIVE=0
 	export EYS_NON_INTERACTIVE
-	start_auth_relay "$auth_port"
-	exec python "$App" --no-browser --auth-port "$auth_port" "$@"
+	# Google redirects the browser to http://localhost:PORT/ on the host, and
+	# the published port (-p) arrives on the container's own address, not on
+	# its 127.0.0.1, so the sign-in server listens on all of the container's
+	# addresses. -p 127.0.0.1:PORT:PORT keeps it off the host's network. With
+	# --network host there is no such boundary: set EYS_AUTH_BIND=localhost.
+	# ARGS come last, so `auth --auth-bind ADDR` also wins.
+	exec python "$App" --no-browser --auth-port "$auth_port" --auth-bind "${EYS_AUTH_BIND:-0.0.0.0}" "$@"
 	;;
 cron)
 	schedule=${EYS_CRON_SCHEDULE:-$DefaultSchedule}
