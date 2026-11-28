@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import sys
 import tempfile
 from dataclasses import dataclass, field
@@ -1319,22 +1320,66 @@ def resolve_settings(args, environ=None, script_dir: Optional[str] = None) -> Se
     )
 
 
+def _uv_available(environ) -> bool:
+    """True if uv can run the shebang: ``$UV`` is an executable file, or
+    ``uv`` is on ``$PATH`` (``os.defpath`` when the environment has none)."""
+    uv = environ.get("UV")
+    if uv and os.path.isfile(uv) and os.access(uv, os.X_OK):
+        return True
+    return shutil.which("uv", path=environ.get("PATH", os.defpath)) is not None
+
+
 def launcher(script_dir: str, environ=None, executable: Optional[str] = None) -> List[str]:
     """How to start this tool again the way the current run was started.
 
     ``uv run`` sets ``$UV`` for the process it starts, so with it set the
-    uv-shebang entry point works and is printed as is. Without it the tool was
-    started by some other Python (``python3 export-youtube-subscriptions``, a
-    venv): that interpreter is printed in front of the entry point, because the
-    shebang alone fails with ``env: uv: No such file or directory`` when uv is
-    not installed. The interpreter under uv is not used: it lives in uv's cache
-    and can be removed by ``uv cache clean``.
+    uv-shebang entry point is printed as is, but only while uv still exists
+    (``$UV`` is executable, or ``uv`` is on ``$PATH``): an inherited ``$UV``
+    from a parent ``uv run``, or one left over after uv was uninstalled,
+    would print a command that fails with ``env: uv: No such file or
+    directory``. Otherwise the interpreter running now is printed in front of
+    the entry point (``python3 export-youtube-subscriptions``, a venv). The
+    interpreter under uv is not used: it lives in uv's cache and can be
+    removed by ``uv cache clean``.
     """
     environ = environ if environ is not None else os.environ
     entry_point = os.path.join(os.path.abspath(script_dir), "export-youtube-subscriptions")
-    if environ.get("UV"):
+    if environ.get("UV") and _uv_available(environ):
         return [entry_point]
     return [executable or sys.executable or "python3", entry_point]
+
+
+# Pinned by the rerun command when the search found no client file or several:
+# the rerun then stops with "not found at ..." (exit 2) instead of searching
+# the terminal's cwd, which may hold a different OAuth client's file.
+CLIENT_SECRETS_PLACEHOLDER = "/path/to/client_secret.json"
+
+
+def _from_env_file(settings: Settings, name: str, key: str) -> bool:
+    return bool(settings.env_file) and settings.sources.get(name) == f"{key} in {settings.env_file}"
+
+
+def _search_for_rerun(settings: Settings) -> Tuple[Optional[str], Optional[str]]:
+    """``(path, None)`` for the one client file the search finds now, or
+    ``(None, problem)`` with none or several (the first clause of the
+    search's own error). Only used when no explicit path is set."""
+    try:
+        path, _ = find_client_secrets(settings.client_secrets_search)
+    except UsageError as e:
+        return None, str(e).split("; ", 1)[0]
+    return path, None
+
+
+def sign_in_hint(settings: Settings) -> Optional[str]:
+    """Why the rerun command names CLIENT_SECRETS_PLACEHOLDER, or None if it
+    names a real file (or none, because the env file sets it)."""
+    if settings.client_secrets:
+        return None
+    _, problem = _search_for_rerun(settings)
+    if problem is None:
+        return None
+    placeholder = CLIENT_SECRETS_PLACEHOLDER
+    return f"{problem}, so the command names {placeholder}: replace {placeholder} with your client file"
 
 
 def sign_in_command(
@@ -1347,28 +1392,41 @@ def sign_in_command(
     in, caches the token where the scheduled run looks for it, and writes the
     same files.
 
-    ``EYS_NON_INTERACTIVE=0`` beats a ``1`` in the env file. Everything that
-    can depend on the cron environment or its cwd is pinned as an absolute
-    flag, so the command does the same run from any shell and any directory:
-    the env file that was read, the output dir, the token, and the client file
-    (explicit, or the one the search finds now; with none or several found the
-    flag is left out and the rerun reports it).
-    """
-    parts = [f"{ENV_NON_INTERACTIVE}=0", *launcher(script_dir, environ, executable)]
-    if settings.env_file:
-        parts += ["--env-file", os.path.abspath(settings.env_file)]
-    parts += ["--output-dir", os.path.abspath(settings.output_dir)]
-    client_secrets = settings.client_secrets
-    if not client_secrets:
-        try:
-            client_secrets, _ = find_client_secrets(settings.client_secrets_search)
-        except UsageError:
-            client_secrets = None
-    if client_secrets:
-        parts += ["--client-secrets", os.path.abspath(client_secrets)]
-    parts += ["--token", os.path.abspath(settings.token_path)]
-    return " ".join(shlex.quote(part) for part in parts)
+    ``EYS_NON_INTERACTIVE=0`` beats a ``1`` in the env file. The env file that
+    was read is pinned as ``--env-file``. Each path setting is then carried
+    over by where it came from, so the command does the same run from any
+    shell and any directory:
 
+    * from a flag, the environment or the default (cwd- or environment-
+      dependent): pinned as an absolute flag;
+    * from the env file: not pinned, the pinned env file supplies it again,
+      unchanged (a 'single-quoted' ``$HOME`` stays literal; a flag would
+      expand it). ``KEY=`` in front unsets a stray value in the terminal's
+      environment, which would otherwise beat the file;
+    * no client file set: the one the search finds now is pinned; with none
+      or several, CLIENT_SECRETS_PLACEHOLDER is (see sign_in_hint()), so the
+      rerun never searches a different cwd and signs in with another file.
+    """
+    prefix = [f"{ENV_NON_INTERACTIVE}=0"]
+    flags: List[str] = []
+    if settings.env_file:
+        flags += ["--env-file", os.path.abspath(settings.env_file)]
+
+    def carry(name: str, key: str, value: Optional[str]) -> None:
+        if _from_env_file(settings, name, key):
+            prefix.append(f"{key}=")
+        elif value:
+            flags.extend((f"--{name}", os.path.abspath(value)))
+
+    carry("output-dir", ENV_OUTPUT_DIR, settings.output_dir)
+    if settings.client_secrets:
+        carry("client-secrets", ENV_CLIENT_SECRETS, settings.client_secrets)
+    else:
+        found, _ = _search_for_rerun(settings)
+        flags += ["--client-secrets", os.path.abspath(found) if found else CLIENT_SECRETS_PLACEHOLDER]
+    carry("token", ENV_TOKEN_PATH, settings.token_path)
+    parts = [*prefix, *launcher(script_dir, environ, executable), *flags]
+    return " ".join(shlex.quote(part) for part in parts)
 
 
 # --------------------------------------------------------------------------
@@ -1566,9 +1624,10 @@ def main(
                 interactive=not settings.non_interactive,
             )
     except SignInRequiredError as e:  # before the fetch and any write: nothing touched
+        hint = sign_in_hint(settings)
         print(
             f"error: {e.reason}; the token needs a fresh interactive sign-in and --non-interactive is set "
-            f"(from {settings.sources['non-interactive']}); run once by hand: "
+            f"(from {settings.sources['non-interactive']}); {hint + '; ' if hint else ''}run once by hand: "
             f"{sign_in_command(settings, script_dir, environ)}",
             file=sys.stderr,
         )

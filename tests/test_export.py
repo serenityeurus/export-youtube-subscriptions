@@ -3551,8 +3551,9 @@ class Issue24NonInteractiveCliTests(unittest.TestCase):
                 if argv:  # an explicit client file is carried into the command
                     self.assertEqual(eys.build_parser().parse_args(self.flags_in(line)).client_secrets,
                                      explicit)
-                else:  # none or several found: no file to pin, the rerun reports it
-                    self.assertNotIn("--client-secrets", self.flags_in(line))
+                else:  # none or several found: a placeholder, never a search by the rerun (#29 N9)
+                    flags = self.flags_in(line)
+                    self.assertEqual(flags[flags.index("--client-secrets") + 1], eys.CLIENT_SECRETS_PLACEHOLDER)
 
     def test_valid_and_refreshable_tokens_work(self):
         self.cache_token()
@@ -3679,9 +3680,11 @@ class Issue24NonInteractiveCliTests(unittest.TestCase):
         self.assertEqual(settings.env_file, env_file)
         self.assertEqual(settings.token_path, self.token)
         self.assertEqual(rerun_client, client_file)
-        for flag in ("--output-dir", "--client-secrets", "--token", "--env-file"):
+        for flag in ("--output-dir", "--client-secrets", "--env-file"):
             value = self.flags_in(line)[self.flags_in(line).index(flag) + 1]
             self.assertTrue(os.path.isabs(value), (flag, value))
+        # The token came from the env file, which is pinned: not repeated as a flag (#29 N8).
+        self.assertNotIn("--token", self.flags_in(line))
 
     def test_explicit_relative_paths_are_made_absolute(self):
         os.makedirs(os.path.join(self.cwd, "keys"))
@@ -3705,11 +3708,15 @@ class Issue24NonInteractiveCliTests(unittest.TestCase):
     def test_command_uses_uv_entry_point_only_under_uv(self):
         # N1 (PR #28 review): without uv the shebang fails, so name the interpreter.
         entry_point = os.path.join(self.bin, "export-youtube-subscriptions")
-        self.assertEqual(eys.launcher(self.bin, {"UV": "/opt/homebrew/bin/uv"}), [entry_point])
+        uv = os.path.join(self.sandbox, "uv")  # #29 N7: $UV must exist, so a real (fake) uv
+        with open(uv, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\n")
+        os.chmod(uv, 0o755)
+        self.assertEqual(eys.launcher(self.bin, {"UV": uv}), [entry_point])
         self.assertEqual(eys.launcher(self.bin, {}, "/v/bin/python"), ["/v/bin/python", entry_point])
         self.assertEqual(eys.launcher(self.bin, {"UV": ""}, "/v/bin/python"), ["/v/bin/python", entry_point])
         for environ, expected in (
-            ({"HOME": self.home, "UV": "/opt/homebrew/bin/uv"}, [entry_point]),
+            ({"HOME": self.home, "UV": uv}, [entry_point]),
             ({"HOME": self.home}, [sys.executable, entry_point]),
         ):
             with self.subTest(uv="UV" in environ):
@@ -3727,7 +3734,7 @@ class Issue24NonInteractiveCliTests(unittest.TestCase):
             token_path=self.token, env_file=None, sources={},
         )
         command = eys.sign_in_command(settings, REPO_DIR, environ={})
-        self.assertNotIn("--client-secrets", command)
+        self.assertIn(f"--client-secrets {eys.CLIENT_SECRETS_PLACEHOLDER}", command)  # nothing found (#29 N9)
         done = subprocess.run(
             ["/bin/sh", "-c", command + " --help"], cwd=self.sandbox, capture_output=True, text=True,
             env={k: v for k, v in os.environ.items() if k != "UV"}, timeout=60,
@@ -3747,6 +3754,212 @@ class Issue24NonInteractiveCliTests(unittest.TestCase):
         text = out.getvalue()
         self.assertIn("--non-interactive", text)
         self.assertIn("EYS_NON_INTERACTIVE", text)
+
+
+class Issue29RerunCommandTests(unittest.TestCase):
+    """#29 (N7-N9 from the PR #28 review): the printed rerun command never
+    signs in with a different client file, starts the tool in a form that
+    works on this host, and leaves env-file values to the env file."""
+
+    # The #24 sandbox and helpers, without re-running the #24 tests.
+    setUp = Issue24NonInteractiveCliTests.setUp
+    secrets = Issue24NonInteractiveCliTests.secrets
+    install = Issue24NonInteractiveCliTests.install
+    run_cli = Issue24NonInteractiveCliTests.run_cli
+    assert_refused = Issue24NonInteractiveCliTests.assert_refused
+    command_in = Issue24NonInteractiveCliTests.command_in
+    flags_in = Issue24NonInteractiveCliTests.flags_in
+    write_env_file = Issue24NonInteractiveCliTests.write_env_file
+    rerun_settings = Issue24NonInteractiveCliTests.rerun_settings
+
+    def fake_executable(self, directory, name="uv"):
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, name)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\nexit 0\n")
+        os.chmod(path, 0o755)
+        return path
+
+    def rerun_in(self, line, cwd, environ=None):
+        """Run the printed command's flags through main() from ``cwd``, with
+        its VAR=value prefix (and ``environ``) as the whole environment."""
+        prefix, flags = self.split_command(line)
+        google = self.install(FakeGoogle(resource=FakeYouTube(1)))
+        old_cwd = os.getcwd()
+        os.chdir(cwd)
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            with redirect_stdout(out), redirect_stderr(err):
+                code = eys.main([*flags, "--date", TODAY], environ={"HOME": self.home, **(environ or {}), **prefix},
+                                script_dir=self.bin)
+        finally:
+            os.chdir(old_cwd)
+        return code, err.getvalue(), google
+
+    def split_command(self, line):
+        argv = self.command_in(line)
+        prefix = {}
+        for word in argv:
+            key, sep, value = word.partition("=")
+            if not sep or not re.fullmatch(r"[A-Z_]+", key):
+                break
+            prefix[key] = value
+        return prefix, self.flags_in(line)
+
+    # N9 ------------------------------------------------------------------
+
+    def assert_placeholder_and_decoy_ignored(self, line, expected_problem):
+        self.assertIn(expected_problem, line)
+        self.assertIn(f"replace {eys.CLIENT_SECRETS_PLACEHOLDER} with your client file", line)
+        flags = self.flags_in(line)
+        self.assertEqual(flags[flags.index("--client-secrets") + 1], eys.CLIENT_SECRETS_PLACEHOLDER)
+        # The command is still the last thing on the line.
+        self.assertTrue(line.split("run once by hand: ", 1)[1].startswith("EYS_NON_INTERACTIVE=0 "))
+        # A terminal in a directory with its own client file must not pick it up.
+        elsewhere = os.path.join(self.sandbox, "elsewhere")
+        os.makedirs(elsewhere, exist_ok=True)
+        decoy = self.secrets(elsewhere, "client_secret_decoy.apps.googleusercontent.com.json")
+        _, rerun_client = self.rerun_settings(line, elsewhere)
+        self.assertEqual(rerun_client, eys.CLIENT_SECRETS_PLACEHOLDER)
+        code, err, google = self.rerun_in(line, elsewhere)
+        self.assertEqual(code, 2, err)
+        self.assertIn(f"OAuth client secrets not found at {eys.CLIENT_SECRETS_PLACEHOLDER!r}", err)
+        self.assertNotIn(decoy, err)
+        self.assertNotIn("run_local_server", google.names())
+        self.assertNotIn("flow", google.names())
+
+    def test_none_found_pins_a_placeholder_not_a_decoy(self):
+        google = self.install(FakeGoogle(resource=FakeYouTube(1)))
+        code, out, err = self.run_cli("--non-interactive")
+        line = self.assert_refused(google, code, out, err)
+        self.assert_placeholder_and_decoy_ignored(
+            line, "OAuth client secrets not found: no *client_secret*.json file in")
+
+    def test_several_found_pins_a_placeholder_not_a_decoy(self):
+        first = self.secrets(self.cwd)
+        second = self.secrets(self.cwd, "client_secret.json")
+        google = self.install(FakeGoogle(resource=FakeYouTube(1)))
+        code, out, err = self.run_cli("--non-interactive")
+        line = self.assert_refused(google, code, out, err)
+        self.assert_placeholder_and_decoy_ignored(line, f"several OAuth client secrets files in {self.cwd!r}")
+        self.assertIn(first, line)
+        self.assertIn(second, line)
+
+    def test_one_found_is_pinned_and_beats_a_decoy(self):
+        client_file = self.secrets(self.cwd)
+        google = self.install(FakeGoogle(resource=FakeYouTube(1)))
+        code, out, err = self.run_cli("--non-interactive")
+        line = self.assert_refused(google, code, out, err)
+        self.assertNotIn(eys.CLIENT_SECRETS_PLACEHOLDER, line)
+        elsewhere = os.path.join(self.sandbox, "elsewhere")
+        os.makedirs(elsewhere)
+        self.secrets(elsewhere, "client_secret_decoy.json")
+        self.assertEqual(self.rerun_settings(line, elsewhere)[1], client_file)
+
+    # N7 ------------------------------------------------------------------
+
+    def test_uv_form_needs_uv_to_exist(self):
+        entry_point = os.path.join(self.bin, "export-youtube-subscriptions")
+        python_form = ["/v/bin/python", entry_point]
+        real_uv = self.fake_executable(os.path.join(self.sandbox, "uv-bin"))
+        not_executable = os.path.join(self.sandbox, "uv-plain")
+        with open(not_executable, "w", encoding="utf-8") as handle:
+            handle.write("")
+        path_dir = os.path.dirname(real_uv)
+        for label, environ, expected in (
+            ("$UV exists", {"UV": real_uv}, [entry_point]),
+            ("$UV stale, uv on PATH", {"UV": "/gone/uv", "PATH": path_dir}, [entry_point]),
+            ("$UV stale, no uv on PATH", {"UV": "/gone/uv", "PATH": self.cwd}, python_form),
+            ("$UV stale, no PATH", {"UV": "/gone/uv"}, python_form),
+            ("$UV not executable", {"UV": not_executable, "PATH": self.cwd}, python_form),
+            ("$UV is a directory", {"UV": path_dir, "PATH": self.cwd}, python_form),
+            ("uv on PATH but not under uv", {"PATH": path_dir}, python_form),
+        ):
+            with self.subTest(label):
+                self.assertEqual(eys.launcher(self.bin, environ, "/v/bin/python"), expected)
+
+    def test_stale_uv_prints_the_interpreter_form_through_main(self):
+        google = self.install(FakeGoogle(resource=FakeYouTube(1)))
+        code, out, err = self.run_cli("--non-interactive",
+                                      environ={"HOME": self.home, "UV": "/gone/uv", "PATH": self.cwd})
+        argv = self.command_in(self.assert_refused(google, code, out, err))
+        self.assertEqual(argv[1:3], [sys.executable, os.path.join(self.bin, "export-youtube-subscriptions")])
+
+    # N8 ------------------------------------------------------------------
+
+    def test_single_quoted_home_in_the_env_file_round_trips_unchanged(self):
+        self.secrets(self.cwd)
+        self.write_env_file("EYS_NON_INTERACTIVE=1\nEYS_TOKEN_PATH='$HOME/x'\nEYS_OUTPUT_DIR='$HOME/out'\n")
+        args = eys.build_parser().parse_args([])
+        refused = eys.resolve_settings(args, {"HOME": self.home}, self.bin)
+        self.assertEqual(refused.token_path, os.path.join(self.bin, "$HOME", "x"))  # literal, anchored
+        self.install(FakeGoogle(resource=FakeYouTube(1)))
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(err):
+            code = eys.main(["--date", TODAY], environ={"HOME": self.home}, script_dir=self.bin)
+        self.assertEqual(code, eys.EXIT_SIGN_IN_REQUIRED, err.getvalue())
+        line = err.getvalue().strip()
+        prefix, flags = self.split_command(line)
+        self.assertNotIn("--token", flags)
+        self.assertNotIn("--output-dir", flags)
+        self.assertEqual(prefix, {"EYS_NON_INTERACTIVE": "0", "EYS_OUTPUT_DIR": "", "EYS_TOKEN_PATH": ""})
+        elsewhere = os.path.join(self.sandbox, "elsewhere")
+        os.makedirs(elsewhere)
+        settings, _ = self.rerun_settings(line, elsewhere)
+        self.assertEqual(settings.token_path, refused.token_path)
+        self.assertEqual(settings.output_dir, refused.output_dir)
+        # A stray value in the terminal's environment does not win over the env file.
+        prefix_environ = {"HOME": self.home, "EYS_TOKEN_PATH": "/stray/token.json",
+                          "EYS_OUTPUT_DIR": "/stray/out", **prefix}
+        rerun = eys.resolve_settings(eys.build_parser().parse_args(flags), prefix_environ, self.bin)
+        self.assertEqual((rerun.token_path, rerun.output_dir), (refused.token_path, refused.output_dir))
+
+    def test_client_file_from_the_env_file_is_left_to_the_env_file(self):
+        client_file = self.secrets(self.bin, "mine.json")
+        self.write_env_file("EYS_NON_INTERACTIVE=1\nEYS_CLIENT_SECRETS=mine.json\n")
+        google = self.install(FakeGoogle(resource=FakeYouTube(1)))
+        code, out, err = self.run_cli()
+        line = self.assert_refused(google, code, out, err)
+        prefix, flags = self.split_command(line)
+        self.assertNotIn("--client-secrets", flags)
+        self.assertEqual(prefix.get("EYS_CLIENT_SECRETS"), "")
+        self.assertNotIn(eys.CLIENT_SECRETS_PLACEHOLDER, line)
+        # Flag values are still pinned: --output-dir and --token came from run_cli's flags.
+        self.assertIn("--output-dir", flags)
+        self.assertIn("--token", flags)
+        self.assertEqual(self.rerun_settings(line, self.sandbox)[1], client_file)
+
+    def test_printed_command_with_empty_prefixes_runs_in_a_shell(self):
+        env_file = self.write_env_file("EYS_TOKEN_PATH='$HOME/x'\n")
+        settings = eys.resolve_settings(eys.build_parser().parse_args([]), {"HOME": self.home}, self.bin)
+        self.assertEqual(settings.env_file, env_file)
+        command = eys.sign_in_command(settings, REPO_DIR, environ={})
+        self.assertIn(" EYS_TOKEN_PATH= ", command)
+        done = subprocess.run(
+            ["/bin/sh", "-c", command + " --help"], cwd=self.sandbox, capture_output=True, text=True,
+            env={k: v for k, v in os.environ.items() if k != "UV"}, timeout=60,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+
+class Issue29DocsTests(unittest.TestCase):
+    def read(self, name):
+        with open(os.path.join(REPO_DIR, name), encoding="utf-8") as handle:
+            return " ".join(handle.read().split())
+
+    def test_readme_matches_the_rerun_command(self):
+        text = self.read("README.md")
+        self.assertNotIn("the rerun then reports that", text)
+        for expected in (eys.CLIENT_SECRETS_PLACEHOLDER, "never searches", "not pinned", "uv is on `PATH`"):
+            self.assertIn(expected, text)
+
+    def test_env_example_preview_wording_is_accurate(self):
+        # N10: runs that stop before the summary (exit 3, early exit 2) preview nothing.
+        with open(os.path.join(REPO_DIR, "export-youtube-subscriptions.env.example"), encoding="utf-8") as handle:
+            text = " ".join(line.lstrip("#").strip() for line in handle).split()
+        text = " ".join(text)
+        self.assertIn("previewed on every run that reaches the summary line (not on one that stops before it, "
+                      "such as exit 3 or an early exit 2)", text)
 
 
 class Issue24DocsTests(unittest.TestCase):
